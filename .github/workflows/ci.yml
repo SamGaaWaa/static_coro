@@ -55,7 +55,7 @@ jobs:
           - name: windows-msvc
             os: windows-latest
             build_type: Debug
-            cmake_args: -A x64
+            cmake_args: '-G "Visual Studio 17 2022" -A x64'
 
     steps:
       - uses: actions/checkout@v4

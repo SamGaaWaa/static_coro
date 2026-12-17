@@ -198,3 +198,7 @@ target_link_libraries(my_target PRIVATE static_coro::static_coro)
 | `STATIC_CORO_BUILD_EXAMPLES` | `ON` (top-level) | Build the examples. |
 | `STATIC_CORO_BUILD_TESTS` | `ON` (top-level) | Build and register tests. |
 | `STATIC_CORO_INSTALL` | `ON` (top-level) | Generate install and export rules. |
+
+## License
+
+MIT License. See [LICENSE](LICENSE).

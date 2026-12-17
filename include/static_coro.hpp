@@ -1,3 +1,6 @@
+// Copyright (c) 2026 SamGaaWaa
+// SPDX-License-Identifier: MIT
+//
 // Self-contained C++20 static coroutine API.
 #pragma once
 #include <cassert>

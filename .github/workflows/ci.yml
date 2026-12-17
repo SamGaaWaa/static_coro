@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-gcc-debug
+            os: ubuntu-24.04
+            build_type: Debug
+            cmake_args: -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+          - name: linux-gcc-release
+            os: ubuntu-24.04
+            build_type: Release
+            cmake_args: -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+          - name: linux-clang-debug
+            os: ubuntu-24.04
+            build_type: Debug
+            cmake_args: -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          - name: linux-clang-sanitize
+            os: ubuntu-24.04
+            build_type: Debug
+            cmake_args: >-
+              -DCMAKE_C_COMPILER=clang
+              -DCMAKE_CXX_COMPILER=clang++
+              -DCMAKE_CXX_FLAGS=-fsanitize=address,undefined
+              -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined
+          - name: linux-gcc-fallback
+            os: ubuntu-24.04
+            build_type: Debug
+            cmake_args: >-
+              -DCMAKE_C_COMPILER=gcc
+              -DCMAKE_CXX_COMPILER=g++
+              -DCMAKE_CXX_FLAGS=-DSTATIC_CORO_USE_INPLACE_STORAGE=0
+          - name: macos-appleclang
+            os: macos-latest
+            build_type: Debug
+            cmake_args: -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          - name: windows-msvc
+            os: windows-latest
+            build_type: Debug
+            cmake_args: -A x64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup CMake
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: '3.28.3'
+
+      - name: Show CMake version
+        run: cmake --version
+
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DSTATIC_CORO_BUILD_TESTS=ON
+          -DSTATIC_CORO_BUILD_EXAMPLES=ON
+          ${{ matrix.cmake_args }}
+
+      - name: Build
+        run: cmake --build build --config ${{ matrix.build_type }} --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure

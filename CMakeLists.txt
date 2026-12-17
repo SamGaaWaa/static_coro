@@ -102,14 +102,6 @@ target_link_libraries(
         $<BUILD_INTERFACE:${STATIC_CORO_STDEXEC_TARGET}>
 )
 
-# C++20 API built on abbreviated function templates. It links the C++20
-# library for the shared operation-state machinery.
-add_library(static_coro_v2 INTERFACE)
-add_library(static_coro::v2 ALIAS static_coro_v2)
-target_link_libraries(static_coro_v2 INTERFACE static_coro)
-target_compile_features(static_coro_v2 INTERFACE cxx_std_20)
-set_target_properties(static_coro_v2 PROPERTIES EXPORT_NAME v2)
-
 # ---------------------------------------------------------------------------
 # Examples / tests
 # ---------------------------------------------------------------------------
@@ -131,7 +123,7 @@ if(STATIC_CORO_INSTALL)
     set(STATIC_CORO_CMAKE_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/static_coro")
 
     install(
-        TARGETS static_coro static_coro_v2
+        TARGETS static_coro
         EXPORT static_coroTargets
     )
     install(

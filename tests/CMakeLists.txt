@@ -23,31 +23,15 @@ if(NOT TARGET GTest::gtest_main)
     FetchContent_MakeAvailable(googletest)
 endif()
 
-add_executable(static_coro_tests compile_time_test.cpp runtime_test.cpp)
+add_executable(static_coro_tests static_coro_test.cpp)
 target_link_libraries(static_coro_tests PRIVATE static_coro::static_coro GTest::gtest_main)
-set_target_properties(static_coro_tests PROPERTIES CXX_EXTENSIONS OFF)
+set_target_properties(
+    static_coro_tests
+    PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+)
 
 include(GoogleTest)
 gtest_discover_tests(static_coro_tests)
-
-if(TARGET static_coro_v2)
-    add_executable(static_coro_v2_tests v2_test.cpp)
-    target_link_libraries(static_coro_v2_tests PRIVATE static_coro::v2 GTest::gtest_main)
-    set_target_properties(
-        static_coro_v2_tests
-        PROPERTIES
-            CXX_STANDARD 20
-            CXX_STANDARD_REQUIRED ON
-            CXX_EXTENSIONS OFF
-    )
-    gtest_discover_tests(static_coro_v2_tests)
-else()
-    message(STATUS "Skipping static_coro_v2_tests: static_coro_v2 is unavailable")
-endif()
-
-add_executable(static_coro_benchmark_switch benchmark_switch.cpp)
-target_link_libraries(static_coro_benchmark_switch PRIVATE static_coro::static_coro)
-set_target_properties(static_coro_benchmark_switch PROPERTIES CXX_EXTENSIONS OFF)
-
-add_test(NAME static_coro.benchmark_switch COMMAND static_coro_benchmark_switch)
-set_tests_properties(static_coro.benchmark_switch PROPERTIES LABELS "benchmark")

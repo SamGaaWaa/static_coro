@@ -1,446 +1,861 @@
+// Self-contained C++20 static coroutine API.
 #pragma once
+#include <cassert>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <new>
+#include <optional>
+#include <stdexec/execution.hpp>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+#include <variant>
 
-#include <static_coro_detail.hpp>
+#if defined(_MSC_VER)
+// MSVC bug: constexpr evaluator ignores case labels nested inside another case
+#ifndef STATIC_CORO_USE_INPLACE_STORAGE
+#define STATIC_CORO_USE_INPLACE_STORAGE 0
+#else
+#if STATIC_CORO_USE_INPLACE_STORAGE
+#error \
+    "MSVC bug: constexpr evaluator ignores case labels nested inside another case"
+#endif
+#endif
+#else
+#ifndef STATIC_CORO_USE_INPLACE_STORAGE
+#define STATIC_CORO_USE_INPLACE_STORAGE 1
+#endif
+#endif
+
+#ifndef STATIC_CORO_MAX_ERROR_SIZE
+#define STATIC_CORO_MAX_ERROR_SIZE 32
+#endif
 
 /**
- * @brief Sequential, coroutine-style authoring of senders without
- * heap-allocated coroutine frames.
+ * @brief A simplified static coroutine API built on C++20 abbreviated function
+ * templates.
  *
- * The @c static_coro facility lets you write asynchronous logic in a
- * sequential style using the pseudo-keywords @c STATIC_CORO_BEGIN,
- * @c STATIC_CORO_AWAIT, and @c STATIC_CORO_END, while keeping the
- * operation state statically sized and free of heap allocation. It is
- * designed for integrating with stdexec-style senders and receivers.
- *
- * @par Overview
- *
- * A "static coroutine" is a member "function-like" block embedded in an
- * operation state class. Unlike a native C++20 coroutine, its frame is
- * probed and sized at compile time and stored directly inside the
- * operation state object. There is no @c coroutine_handle, no promise
- * type, and no dynamic allocation.
- *
- * Because the frame is static:
- *
- * @li The coroutine body may not declare local variables. All state that
- * must survive suspension points must be declared as member variables of
- * the operation state.
- * @li A default constructor must be provided; it is used only
- * at compile time to probe the size of the coroutine frame.
- * @li Members that cannot be default constructed (e.g. a stored receiver)
- * should be wrapped in @c std::optional.
- *
- * @par Example
+ * With @c static_coro the user only writes a functor with a
+ * @c static constexpr void resume(auto& ctx) member (or a stateless lambda
+ * with a context) and the library turns it into a stdexec sender; no sender or
+ * operation-state boilerplate is needed.
  *
  * @code
- * struct coro_sender {
- *   using sender_concept = stdexec::sender_tag;
- *   using completion_signatures =
- *       stdexec::completion_signatures<stdexec::set_value_t(std::uint64_t)>;
+ * struct work {
+ *   int i = 0;
+ *   std::uint64_t sum = 0;
  *
- *   // The operation state must derive (CRTP) from
- *   // static_coro::operation_state_base.
- *   template <class R>
- *   struct coro_op : static_coro::operation_state_base<coro_op<R>> {
- *     std::optional<R> r;  // Wrapped in std::optional to make it
- *                          // default-constructible.
- *     int i = 0;
- *     std::uint64_t sum = 0;
- *
- *     // The coroutine begins with STATIC_CORO_BEGIN and ends with
- *     // STATIC_CORO_END. It is essentially a member function of coro_op
- *     // and cannot contain local variables.
- *     STATIC_CORO_BEGIN
- *
- *     for (; i < 10; ++i) {
- *       // STATIC_CORO_AWAIT suspends the current coroutine until the
- *       // sender finishes. When the sender completes with set_value, all
- *       // values are ignored and the coroutine resumes. set_error or
- *       // set_stopped will terminate the current coroutine and forward
- *       // the stop/error signal to the receiver obtained from
- *       // 'get_receiver'. If any senders in this coroutine send stop or
- *       // error signals, they must also be declared in
- *       // completion_signatures.
- *       STATIC_CORO_AWAIT(stdexec::just(i + 1) |
- *                         stdexec::then([this](int x) noexcept { sum += x; }));
+ *   static constexpr void resume(auto& ctx) noexcept {
+ *     STATIC_CORO_BEGIN(ctx)
+ *     for (; ctx.i < 10; ++ctx.i) {
+ *       STATIC_CORO_AWAIT(stdexec::just(ctx.i) |
+ *                             stdexec::then([&ctx](int v) noexcept {
+ *                               ctx.sum += static_cast<std::uint64_t>(v);
+ *                             }));
  *     }
- *
- *     // Call set_* manually; after that, *this may be destroyed.
- *     stdexec::set_value(std::move(*r), sum);
- *     return;
- *
+ *     STATIC_CORO_RETURN_VALUE(ctx.sum)
  *     STATIC_CORO_END
- *
- *     // A default constructor is needed to probe the size of the
- *     // coroutine frame; it is called only at compile time. Members that
- *     // cannot be default-constructed can be wrapped in std::optional.
- *     coro_op() = default;
- *
- *     template <class _R>
- *     coro_op(_R &&rr) : r(std::in_place, std::forward<_R>(rr)) {}
- *
- *     // Must have a non-const, noexcept get_receiver member function,
- *     // and it must return a reference to the receiver.
- *     auto &get_receiver() noexcept { return *r; }
- *   };
- *
- *   template <class R>
- *   auto connect(R &&r) && {
- *     // The operation state must be constructed via static_coro::make_op.
- *     return static_coro::make_op<coro_op<std::decay_t<R>>>(
- *         std::forward<R>(r));
  *   }
  * };
  *
- * static_assert(stdexec::sender<coro_sender>);
+ * using sigs = static_coro::completion_signatures<
+ *     stdexec::set_value_t(std::uint64_t)>;
+ *
+ * auto [sum] = stdexec::sync_wait(
+ *     static_coro::make_sender<work, sigs>()).value();
  * @endcode
  *
- * @par Requirements on the operation state
+ * @par Requirements
  *
- * An operation state used with @c static_coro must satisfy all of the
- * following:
- *
- * @li It derives from @c static_coro::operation_state_base&lt;itself&gt;
- * using CRTP.
- * @li It provides a default constructor, used solely to probe
- * the frame size at compile time.
- * @li It provides a non-const, @c noexcept member function @c get_receiver()
- * that returns a reference to its receiver.
- * @li All cross-suspension state is stored in member variables; the
- * coroutine body itself contains no locals.
- *
- * @par The logical steps involved in an await
- *
- * The logical steps involved in @c STATIC_CORO_AWAIT are:
- *
- * @li @c STATIC_CORO_AWAIT suspends the current coroutine and starts the
- * given sender.
- * @li When the sender completes with @c set_value, all completion values
- * are ignored and the coroutine resumes at the point immediately following
- * the await.
- * @li When the sender completes with @c set_error or @c set_stopped, the
- * current coroutine is terminated and the error/stop signal is forwarded
- * directly to the receiver.
- * @li Consequently, if any sender awaited in the coroutine may complete
- * with @c set_error or @c set_stopped, those signatures must also appear in
- * the enclosing sender's @c completion_signatures.
- *
- * @par Thread safety
- *
- * static_coro operation states are not thread-safe. A static coroutine
- * must be resumed on the thread that is currently driving it. Its driver
- * state lives on that thread's stack and is not synchronized for
- * cross-thread completion, so an await must not complete on a different
- * thread. In particular, awaiting a scheduler directly is not allowed:
- *
- * @code
- * // bad code, can not resume on other threads
- * STATIC_CORO_AWAIT(stdexec::schedule(thread_pool.get_scheduler()));
- * @endcode
- *
- * To run work on another thread, return to the original scheduler before
- * the await completes:
- *
- * @code
- * // good code
- * STATIC_CORO_AWAIT(stdexec::get_scheduler() |
- *                   stdexec::let_value([](auto sched) {
- *                       return stdexec::starts_on(thread_pool.get_scheduler(), do_work) |
- *                              stdexec::continues_on(sched);
- *                   }));
- * @endcode
- *
- * As with any stdexec operation state, the coroutine must also not be
- * started or resumed concurrently from multiple threads.
+ * @li C++20.
+ * @li The functor must be default-constructible. A default constructed
+ * instance is used only at compile time to probe the size of the operation
+ * states awaited by the coroutine.
+ * @li The functor is constructed in place from the arguments passed to
+ * @c make_sender. It does not need to be movable or copyable. A default
+ * constructor must still be available for probing.
+ * @li The functor's state must be usable in a constant expression (for
+ * example integers, pointers, or other literal types). This follows from the
+ * compile-time probe.
+ * @li The functor must provide
+ * @c static constexpr void resume(auto& ctx) noexcept.
+ * @li Pass the operation-state argument to @c STATIC_CORO_BEGIN, for
+ * example @c STATIC_CORO_BEGIN(ctx).
+ * @li Awaited error types must fit in @c STATIC_CORO_MAX_ERROR_SIZE (32 bytes
+ * by default) and be aligned no more than @c alignof(std::max_align_t).
+ * @li The coroutine body may not rely on local variables surviving an await.
+ * Keep cross-suspension state in the functor.
+ * @li Place @c STATIC_CORO_BEGIN at the start of the body, and put each
+ * @c STATIC_CORO_AWAIT and @c STATIC_CORO_END on its own line. The line
+ * offset is used as the resume state.
  *
  * @par Completion
  *
- * The coroutine does not complete implicitly. The author must call
- * @c set_value, @c set_error, or @c set_stopped on the receiver manually
- * before returning from the coroutine body. After such a call, the
- * operation state (i.e. @c *this) may be destroyed at any time and must
- * not be accessed further.
+ * The sender's @c completion_signatures are supplied by the user as the second
+ * template argument of @c make_sender. They are used verbatim, so they must
+ * list every value, error, and stopped completion that the coroutine can
+ * produce, including those propagated from awaited senders.
  *
- * @par Creating the operation state
- *
- * An operation state must be created through
- * @c static_coro::make_op&lt;Op&gt;(args...). Direct construction of the
- * operation state (e.g. @c coro_op{...}) is not supported, since
- * @c make_op performs the frame embedding and initialization. The state
- * is returned from @c connect and owned by the sender machinery:
+ * Error and stop signals are forwarded with their original types. For example:
  *
  * @code
- * template <class R>
- * auto connect(R &&r) && {
- *   return static_coro::make_op<coro_op<std::decay_t<R>>>(std::forward<R>(r));
- * }
+ * using sigs = static_coro::completion_signatures<
+ *     stdexec::set_value_t(std::uint64_t),
+ *     stdexec::set_error_t(std::error_code),
+ *     stdexec::set_stopped_t()>;
+ *
+ * auto sndr = static_coro::make_sender<work, sigs>();
+ * // or, to pass constructor arguments to work:
+ * auto sndr2 = static_coro::make_sender<work, sigs>(42);
  * @endcode
  *
+ * @par Context lambdas
+ *
+ * A stateless lambda can take the coroutine state through an explicit context
+ * object using @c make_sender_with_context. The context is constructed in
+ * place from the arguments following the lambda:
+ *
+ * @code
+ * using sigs = static_coro::completion_signatures<
+ *     stdexec::set_value_t(std::uint64_t)>;
+ *
+ * auto sndr = static_coro::make_sender_with_context<
+ *     std::tuple<int, int, std::uint64_t>, sigs>(
+ *     [](auto& ctx) constexpr noexcept {
+ *       auto& [i, max, sum] = ctx.context();
+ *       STATIC_CORO_BEGIN(ctx)
+ *       for (; i < max; ++i) {
+ *         STATIC_CORO_AWAIT(stdexec::just(i + 1) |
+ *                              stdexec::then([&](int v) noexcept {
+ *                                sum += static_cast<std::uint64_t>(v);
+ *                              }));
+ *       }
+ *       STATIC_CORO_RETURN_VALUE(sum)
+ *       STATIC_CORO_END
+ *     },
+ *     0, 10, 0);
+ * @endcode
+ *
+ * The lambda must be stateless (default-initializable); the context type must
+ * be default-initializable for probing and constructible from the extra
+ * arguments. The context itself does not need to be movable or copyable.
+ *
+ * @par Thread safety
+ *
+ * An operation state must only be driven by one thread at a time, and an
+ * await must not complete on a different thread.
  */
+namespace static_coro {
 
-namespace static_coro
-{
+/**
+ * @brief Convenience alias for the completion signatures accepted by
+ * @c make_sender.
+ */
+template <class... Sigs>
+using completion_signatures = stdexec::completion_signatures<Sigs...>;
 
-    template <class Op>
-    struct operation_state_base
-    {
-        using operation_state_concept = stdexec::operation_state_tag;
+namespace detail {
 
-        // size, align
-        constexpr std::pair<std::size_t, std::size_t> __probe_storage_size()
-        {
-            std::size_t size = 1;
-            std::size_t align = 1;
-            Op &b = *static_cast<Op *>(this);
+struct op_info {
+  std::size_t size = 0;
+  std::size_t align = 0;
+  std::size_t line = 0;
+};
 
-            detail::op_info info;
-            b.template __resume<true>(&info);
+template <class... Ts>
+consteval std::size_t max_size() {
+  std::size_t n = 0;
+  (
+      [&]() {
+        if (sizeof(Ts) > n)
+          n = sizeof(Ts);
+      }(),
+      ...);
+  return n;
+}
 
-            int lines = info.line;
-            for (int line = 0; line <= lines; ++line)
-            {
-                b.__set_state(line);
-                b.template __resume<true>(&info);
-                if (info.size > size)
-                    size = info.size;
-                if (info.align > align)
-                    align = info.align;
-            }
-            b.__set_state(0);
-            return {size, align};
-        }
+template <class... Ts>
+consteval std::size_t max_align() {
+  std::size_t n = 0;
+  (
+      [&]() {
+        if (alignof(Ts) > n)
+          n = alignof(Ts);
+      }(),
+      ...);
+  return n;
+}
 
-        constexpr operation_state_base() = default;
-        operation_state_base(const operation_state_base &) = delete;
-        operation_state_base &operator=(const operation_state_base &) = delete;
-        operation_state_base(operation_state_base &&) = delete;
-        operation_state_base &operator=(operation_state_base &&) = delete;
+template <class... Es>
+struct error_trait;
 
-    private:
-        constexpr void drive() noexcept
-        {
-            using detail::drive_state;
-            drive_state st{drive_state::pending};
-            _st = &st;
-            while (true)
-            {
-                static_cast<Op *>(this)->__resume();
-                if (st.s == drive_state::pending)
-                    return; // *this may be destroyed
-                // *this still alive
-                if (st.s != drive_state::finished)
-                {
-                    static_cast<Op *>(this)->__resume();
-                    return;
-                }
-                st.s = drive_state::pending;
-            }
-        }
+template <class T>
+  requires(!requires(T t) { t.index(); })
+struct error_trait<T> {
+  static constexpr std::size_t size = 0;
+  static constexpr std::size_t align = 0;
+  static constexpr bool has_error = false;
+};
 
-        detail::drive_state *_st = nullptr;
-        std::uint8_t *_storage{};
-        uint32_t _value : 31 = 0;
-        uint32_t _spawning : 1 = 0;
+template <class... Es>
+struct error_trait<std::variant<Es...>> {
+  static_assert(sizeof...(Es) > 0);
+  static constexpr std::size_t size = max_size<Es...>();
+  static constexpr std::size_t align = max_align<Es...>();
+  static constexpr bool has_error = sizeof...(Es) > 0;
+};
 
-    public:
-        constexpr uint32_t __state() const noexcept
-        {
-            return _value;
-        }
+struct error_handler_t {
+  void (*dispatch_error)(void* storage, void* receiver) noexcept = nullptr;
+};
 
-        constexpr void __set_state(uint32_t s) noexcept
-        {
-            _value = s;
-        }
+struct drive_state {
+  enum state : char { pending, finished, stopped, failed };
 
-        constexpr void __complete() noexcept
-        {
-            if (_spawning)
-            {
-                _st->s = detail::drive_state::finished;
-                return;
-            }
-            drive();
-        }
+  template <class R, class E>
+  void emplace_error(E&& err) {
+    using err_t = std::decay_t<E>;
+    static_assert(sizeof(err_t) <= STATIC_CORO_MAX_ERROR_SIZE);
+    static_assert(alignof(err_t) <= alignof(std::max_align_t));
+    new (error) err_t(std::forward<E>(err));
+    static constexpr detail::error_handler_t h{
+        .dispatch_error = +[](void* storage, void* r) noexcept {
+          err_t* e = static_cast<err_t*>(storage);
+          err_t tmp(std::move(*e));
+          std::destroy_at(e);
+          auto& rr = *static_cast<R*>(r);
+          stdexec::set_error(std::move(rr), std::move(tmp));
+        }};
+    error_handler = &h;
+  }
 
-        constexpr void __stop() noexcept
-        {
-            using detail::drive_state;
-            if (_spawning)
-            {
-                _st->s = drive_state::stopped;
-                return;
-            }
-            drive_state st{drive_state::stopped};
-            _st = &st;
-            static_cast<Op *>(this)->__resume();
-        }
+  void dispatch_error(auto& r) noexcept {
+    error_handler->dispatch_error(error, std::addressof(r));
+  }
 
-        template <class E>
-        constexpr void __error(E &&e) noexcept
-        {
-            using detail::drive_state;
-            using r_t = std::decay_t<decltype(static_cast<Op *>(this)->get_receiver())>;
-            if (_spawning)
-            {
-                _st->emplace_error<r_t>(std::forward<E>(e));
-                _st->s = drive_state::failed;
-                return;
-            }
-            drive_state st{drive_state::failed};
-            st.emplace_error<r_t>(std::forward<E>(e));
-            _st = &st;
-            static_cast<Op *>(this)->__resume();
-        }
+  state s = pending;
+  alignas(std::max_align_t) std::uint8_t error[STATIC_CORO_MAX_ERROR_SIZE];
+  const error_handler_t* error_handler = nullptr;
+};
 
-        constexpr std::uint8_t *__get_storage() noexcept
-        {
-            return _storage;
-        }
+template <class Op, bool Inplace>
+struct op_with_storage;
 
-        constexpr void __set_storage(std::uint8_t *storage)
-        {
-            _storage = storage;
-        }
+template <class Op>
+struct op_with_storage<Op, true> {
+  using operation_state_concept = stdexec::operation_state_tag;
 
-        constexpr void __dispatch_error() noexcept
-        {
-            _st->dispatch_error(static_cast<Op *>(this)->get_receiver());
-        }
+  static constexpr auto _op_info = Op::__probe_storage_size();
 
-        constexpr void start() & noexcept { drive(); }
+  // The in-place tag keeps this constructor from being selected when
+  // stdexec emplaces a composed operation state through __emplace_from; the
+  // conversion to op_with_storage then uses copy elision instead.
+  template <class... Args>
+  constexpr op_with_storage(std::in_place_t, Args&&... args)
+      : op(std::forward<Args>(args)...) {
+    op.__set_storage(buf);
+  }
 
-        constexpr bool __stopped() const noexcept
-        {
-            return _st->s == detail::drive_state::stopped;
-        }
+  constexpr void start() & noexcept { stdexec::start(op); }
 
-        constexpr bool __failed() const noexcept
-        {
-            return _st->s == detail::drive_state::failed;
-        }
+  Op op;
+  alignas(_op_info.second) std::uint8_t buf[_op_info.first];
+};
 
-        template <stdexec::sender S>
-        constexpr void __spawn(S &&sndr)
-        {
-            using op_t = stdexec::connect_result_t<std::decay_t<S>, detail::resume_receiver<Op>>;
+template <class Op>
+struct op_with_storage<Op, false> {
+  using operation_state_concept = stdexec::operation_state_tag;
 
-            _spawning = 1;
-            struct guard
-            {
-                operation_state_base *self;
-                constexpr ~guard() { self->_spawning = 0; }
-            } g{this};
+  template <class... Args>
+  constexpr op_with_storage(std::in_place_t, Args&&... args)
+      : op(std::forward<Args>(args)...) {
+    auto [op_size, _] = Op::__probe_storage_size();
+    this->total = op_size;
+  }
 
-            auto *op = new (_storage)
-                op_t(stdexec::connect(std::forward<S>(sndr), detail::resume_receiver<Op>{static_cast<Op *>(this)}));
-            stdexec::start(*op);
-        }
-    };
-
-
-    template <class Op, class... Args>
-    constexpr auto make_op(Args &&...args)
-    {
-        return detail::make_op<Op>(std::forward<Args>(args)...);
+  constexpr ~op_with_storage() {
+    auto* p = op.__get_storage();
+    if (!p)
+      return;
+    if constexpr (requires {
+                    stdexec::get_allocator(
+                        stdexec::get_env(op.__get_receiver()));
+                  }) {
+      auto alloc =
+          stdexec::get_allocator(stdexec::get_env(op.__get_receiver()));
+      using alloc_t = typename std::allocator_traits<
+          decltype(alloc)>::template rebind_traits<std::uint8_t>;
+      alloc_t a{alloc};
+      alloc_t::deallocate(a, p, this->total);
+    } else {
+      delete[] static_cast<std::uint8_t*>(p);
     }
+  }
 
-} // namespace static_coro
-
-#define STATIC_CORO_BEGIN                                                                       \
-    template <bool __ProbeOpStateSize = false>                                                  \
-    constexpr void __resume(::static_coro::detail::op_info *__OpStorageInfo = nullptr) noexcept \
-    {                                                                                           \
-        constexpr int __coro_start_line__ = __LINE__;                                           \
-        int __coro_resume_point__ = static_cast<int>(this->__state());                          \
-        if constexpr (__ProbeOpStateSize)                                                       \
-        {                                                                                       \
-            if (__OpStorageInfo->line == 0)                                                     \
-                __coro_resume_point__ = -1;                                                     \
-            else                                                                                \
-                __coro_resume_point__ += __LINE__;                                              \
-        }                                                                                       \
-        switch (__coro_resume_point__)                                                          \
-        case 0:                                                                                 \
-        {
-
-#define STATIC_CORO_END                                         \
-    }                                                           \
-    if constexpr (__ProbeOpStateSize)                           \
-    {                                                           \
-        __OpStorageInfo->line = __LINE__ - __coro_start_line__; \
-    }                                                           \
+  constexpr void start() & noexcept {
+    STDEXEC_TRY {
+      if constexpr (requires {
+                      stdexec::get_allocator(
+                          stdexec::get_env(op.__get_receiver()));
+                    }) {
+        auto alloc =
+            stdexec::get_allocator(stdexec::get_env(op.__get_receiver()));
+        using alloc_t = typename std::allocator_traits<
+            decltype(alloc)>::template rebind_traits<std::uint8_t>;
+        alloc_t a{alloc};
+        auto* p = alloc_t::allocate(a, this->total);
+        op.__set_storage(p);
+      } else {
+        auto* p = new std::uint8_t[this->total];
+        op.__set_storage(p);
+      }
     }
+    STDEXEC_CATCH_ALL {
+      if constexpr (requires {
+                      stdexec::set_error(std::move(op.__get_receiver()),
+                                         std::current_exception());
+                    }) {
+        stdexec::set_error(std::move(op.__get_receiver()),
+                           std::current_exception());
+        return;
+      } else
+        std::terminate();
+    }
+    stdexec::start(op);
+  }
 
-#define STATIC_CORO_THROW(__ERR_)                                    \
-    { ::stdexec::set_error(std::move(this->get_receiver()), (__ERR_)); \
-    return; }
+  Op op;
+  std::size_t total = 0;
+};
 
-#define STATIC_CORO_STOP                                     \
-    { ::stdexec::set_stopped(std::move(this->get_receiver())); \
-    return; }
+template <class Op, class... Args>
+constexpr auto make_op(Args&&... args) {
+#if STATIC_CORO_USE_INPLACE_STORAGE
+  static_assert(std::is_default_constructible_v<Op>,
+                "Operation state should be default constructible.");
+  return op_with_storage<Op, true>(std::in_place, std::forward<Args>(args)...);
+#else
+  return op_with_storage<Op, false>(std::in_place, std::forward<Args>(args)...);
+#endif
+}
 
-#define STATIC_CORO_RETURN_VALUE(...)                                   \
-    { ::stdexec::set_value(std::move(this->get_receiver()), __VA_ARGS__); \
-    return; }
+template <class Op>
+struct resume_receiver {
+  using receiver_concept = stdexec::receiver_tag;
+
+  Op* self;
+
+  constexpr void set_value(auto&&...) noexcept { self->__complete(); }
+
+  constexpr void set_stopped() noexcept { self->__stop(); }
+
+  template <class E>
+  constexpr void set_error(E&& e) noexcept {
+    self->__error(std::forward<E>(e));
+  }
+
+  constexpr auto get_env() const noexcept {
+    return stdexec::get_env(self->__get_receiver());
+  }
+};
+
+template <bool Probe>
+struct probe_support;
+
+template <>
+struct probe_support<true> {
+  static constexpr bool __probe_op_state_size() noexcept { return true; }
+
+  constexpr void __set_probe_info(
+      ::static_coro::detail::op_info* info) noexcept {
+    _info = info;
+  }
+
+  constexpr ::static_coro::detail::op_info* __op_storage_info()
+      const noexcept {
+    return _info;
+  }
+
+ private:
+  ::static_coro::detail::op_info* _info = nullptr;
+};
+
+template <>
+struct probe_support<false> {
+  static constexpr bool __probe_op_state_size() noexcept { return false; }
+
+  constexpr void __set_probe_info(
+      ::static_coro::detail::op_info* info) noexcept {}
+
+  constexpr ::static_coro::detail::op_info* __op_storage_info()
+      const noexcept {
+    return nullptr;
+  }
+};
+
+template <class Derived>
+struct operation_state_base {
+  using operation_state_concept = stdexec::operation_state_tag;
+
+  void __complete() noexcept {
+    if (_spawning) {
+      _st->s = drive_state::finished;
+      return;
+    }
+    drive();
+  }
+
+  void __stop() noexcept {
+    if (_spawning) {
+      _st->s = drive_state::stopped;
+      return;
+    }
+    drive_state st{drive_state::stopped};
+    _st = &st;
+    static_cast<Derived*>(this)->__resume();
+  }
+
+  template <class E>
+  void __error(E&& e) noexcept {
+    using r_t =
+        std::decay_t<decltype(static_cast<Derived*>(this)->__get_receiver())>;
+    if (_spawning) {
+      _st->template emplace_error<r_t>(std::forward<E>(e));
+      _st->s = drive_state::failed;
+      return;
+    }
+    drive_state st{drive_state::failed};
+    st.template emplace_error<r_t>(std::forward<E>(e));
+    _st = &st;
+    static_cast<Derived*>(this)->__resume();
+  }
+
+  void __dispatch_error() noexcept {
+    _st->dispatch_error(static_cast<Derived*>(this)->__get_receiver());
+  }
+
+  void start() & noexcept { drive(); }
+
+  bool __stopped() const noexcept { return _st->s == drive_state::stopped; }
+
+  bool __failed() const noexcept { return _st->s == drive_state::failed; }
+
+  constexpr std::uint8_t* __get_storage() noexcept { return _storage; }
+
+  constexpr void __set_storage(std::uint8_t* storage) { _storage = storage; }
+
+  constexpr std::uint32_t __state() const noexcept { return _value; }
+
+  constexpr void __set_state(std::uint32_t s) noexcept { _value = s; }
+
+  template <stdexec::sender S>
+  void __spawn(S&& sndr) noexcept {
+    using op_t =
+        stdexec::connect_result_t<std::decay_t<S>, resume_receiver<Derived>>;
+
+    _spawning = 1;
+    struct guard {
+      operation_state_base* self;
+      ~guard() { self->_spawning = 0; }
+    } g{this};
+
+    op_t* op = nullptr;
+    if constexpr (std::is_nothrow_invocable_v<stdexec::connect_t, S,
+                                              resume_receiver<Derived>>)
+      op = new (_storage) op_t(stdexec::connect(
+          std::forward<S>(sndr),
+          resume_receiver<Derived>{static_cast<Derived*>(this)}));
+    else {
+      STDEXEC_TRY {
+        op = new (_storage) op_t(stdexec::connect(
+            std::forward<S>(sndr),
+            resume_receiver<Derived>{static_cast<Derived*>(this)}));
+      }
+      STDEXEC_CATCH_ALL {
+        __error(std::current_exception());
+        return;
+      }
+    }
+    stdexec::start(*op);
+  }
+
+ private:
+  void drive() noexcept {
+    drive_state st;
+    _st = &st;
+    while (true) {
+      static_cast<Derived*>(this)->__resume();
+      if (st.s == drive_state::pending)
+        return;
+      if (st.s != drive_state::finished) {
+        static_cast<Derived*>(this)->__resume();
+        return;
+      }
+      st.s = drive_state::pending;
+    }
+  }
+
+  drive_state* _st = nullptr;
+  std::uint8_t* _storage{};
+  std::uint32_t _value : 31 = 0;
+  std::uint32_t _spawning : 1 = 0;
+};
+
+template <bool Enable>
+struct finish_guard {
+  constexpr finish_guard() = default;
+  constexpr ~finish_guard() {
+    if constexpr (Enable) {
+      if (!_dismiss) [[unlikely]] {
+        if (std::uncaught_exceptions() == 0)
+          std::terminate();  // Should call set_* before return
+      }
+    }
+  }
+  constexpr void dismiss() noexcept { _dismiss = true; }
+  bool _dismiss{false};
+};
+
+template <class F, class Context>
+  requires(std::default_initializable<F> && std::default_initializable<Context>)
+struct context_wrapper {
+  constexpr context_wrapper() = default;
+
+  template <class A, class... _Args>
+  constexpr context_wrapper(A&& a, _Args&&... args)
+      : _ctx(std::forward<A>(a), std::forward<_Args>(args)...) {}
+
+  context_wrapper(const context_wrapper&) = delete;
+  context_wrapper(context_wrapper&&) = delete;
+  context_wrapper& operator=(const context_wrapper&) = delete;
+  context_wrapper& operator=(context_wrapper&&) = delete;
+
+  static constexpr void resume(auto& self) { F{}(self); }
+
+  constexpr auto& context() noexcept { return _ctx; }
+
+  constexpr const auto& context() const noexcept { return _ctx; }
+
+ private:
+  Context _ctx;
+};
+
+}  // namespace detail
+
+/**
+ * @brief The operation state generated for a functor and a receiver.
+ *
+ * The functor is inherited by the operation state, so the reference passed to
+ * @c Functor::resume refers to this derived type.
+ */
+template <class Functor, class R, bool Probe>
+struct operation : Functor,
+                   detail::operation_state_base<operation<Functor, R, Probe>>,
+                   detail::probe_support<Probe> {
+  constexpr operation() = default;
+
+  template <class RR, class... Args>
+    requires std::constructible_from<Functor, Args...>
+  constexpr operation(RR&& rr, Args&&... args)
+      : Functor(std::forward<Args>(args)...),
+        _r(std::in_place, std::forward<RR>(rr)) {}
+
+  constexpr void __resume() noexcept {
+    if constexpr (noexcept(Functor::resume(*static_cast<operation*>(this)))) {
+      Functor::resume(*static_cast<operation*>(this));
+    } else {
+      STDEXEC_TRY {
+        Functor::resume(*static_cast<operation*>(this));
+      }
+      STDEXEC_CATCH_ALL {
+        if constexpr (requires {
+                        stdexec::set_error(std::move(__get_receiver()),
+                                           std::current_exception());
+                      })
+          stdexec::set_error(std::move(__get_receiver()),
+                             std::current_exception());
+        else
+          std::terminate();
+      }
+    }
+  }
+
+  constexpr auto& __get_receiver() noexcept { return *_r; }
+
+  static constexpr std::pair<std::size_t, std::size_t> __probe_storage_size() {
+    using probe_op = operation<Functor, R, true>;
+
+    probe_op probe;
+    ::static_coro::detail::op_info info;
+    probe.__set_probe_info(&info);
+    probe.__set_state(0x7FFFFFFF);
+    probe.__resume();
+
+    std::size_t size = 1;
+    std::size_t align = 1;
+    int lines = static_cast<int>(info.line);
+    // Offset 0 is the body's entry case; probing it would execute user
+    // code. Only offsets after the beginning can hold await cases.
+    for (int line = 1; line <= lines; ++line) {
+      probe.__set_probe_info(&info);
+      probe.__set_state(static_cast<std::uint32_t>(line));
+      probe.__resume();
+      if (info.size > size)
+        size = info.size;
+      if (info.align > align)
+        align = info.align;
+    }
+    probe.__set_state(0);
+    return {size, align};
+  }
+
+ private:
+  std::optional<R> _r;
+};
+
+/**
+ * @brief Sender generated by @c make_sender.
+ */
+template <class Functor, class CompletionSignatures, class... Args>
+struct basic_sender {
+  using sender_concept = stdexec::sender_tag;
+  using completion_signatures = CompletionSignatures;
+
+  std::tuple<Args...> args;
+
+  template <class R>
+  stdexec::operation_state auto connect(R&& rr) && {
+    using op_t = operation<Functor, std::decay_t<R>, false>;
+    return std::apply(
+        [r = std::forward<R>(rr)]<class... _Args>(_Args&&... args) mutable {
+          return static_coro::detail::make_op<op_t>(
+              std::move(r), std::forward<_Args>(args)...);
+        },
+        std::move(args));
+  }
+};
+
+/**
+ * @brief Turns a functor type into a sender with the given completion
+ * signatures.
+ *
+ * @c Functor is constructed in place inside the operation state from the
+ * arguments passed to @c make_sender, so it does not need to be movable or
+ * copyable. It must still be default-constructible for the compile-time frame
+ * probe.
+ *
+ * The completion signatures are used verbatim. They must include every value,
+ * error, and stopped completion the coroutine can produce.
+ */
+template <class Functor, class CompletionSignatures, class... Args>
+  requires std::constructible_from<Functor, Args...>
+constexpr auto make_sender(Args&&... args) {
+  static_assert(std::is_default_constructible_v<Functor>,
+                "static_coro requires a default-constructible functor for "
+                "frame probing");
+  return basic_sender<Functor, CompletionSignatures, std::decay_t<Args>...>{
+      .args{std::forward<Args>(args)...}};
+}
+
+/**
+ * @brief Creates a sender from a stateless lambda and an in-place context.
+ *
+ * The lambda receives the operation state as its parameter and accesses the
+ * context through @c ctx.context(). The context is constructed in place from
+ * @p args. The lambda must be stateless/default-initializable, and the context
+ * must be default-initializable for the compile-time probe.
+ */
+template <class Context,
+          class CompletionSignatures,
+          class Functor,
+          class... Args>
+constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
+  static_assert(std::is_class_v<std::decay_t<Functor>>,
+                "make_sender_with_context requires a lambda or function "
+                "object type");
+  static_assert(std::default_initializable<std::decay_t<Functor>>,
+                "make_sender_with_context requires a stateless/default-"
+                "initializable lambda");
+  static_assert(std::default_initializable<Context>,
+                "make_sender_with_context requires a default-initializable "
+                "context for frame probing");
+  (void)f;
+  return make_sender<detail::context_wrapper<std::decay_t<Functor>, Context>,
+                     CompletionSignatures>(std::forward<Args>(args)...);
+}
+
+}  // namespace static_coro
+
+#define STATIC_CORO_BEGIN(__Self_)                                          \
+  {                                                                            \
+    constexpr int __coro_start_line__ = __LINE__;                              \
+    auto& __self = (__Self_);                                                  \
+    using __self_t = std::decay_t<decltype(__self)>;                           \
+    ::static_coro::detail::finish_guard<!__self_t::__probe_op_state_size()> \
+        __coro_guard__;                                                        \
+    switch (__self.__state())                                                  \
+    case 0: {
+#define STATIC_CORO_END                                             \
+  }                                                                    \
+  if constexpr (__self_t::__probe_op_state_size()) {                   \
+    __self.__op_storage_info()->line = __LINE__ - __coro_start_line__; \
+    return;                                                            \
+  }                                                                    \
+  }
+
+#define STATIC_CORO_AWAIT(...)                                              \
+  case (__LINE__ - __coro_start_line__): {                                     \
+    static_assert(__LINE__ - __coro_start_line__ > 0);                         \
+    using __sndr_t = std::decay_t<decltype((__VA_ARGS__))>;                    \
+    using __env_t =                                                            \
+        std::decay_t<decltype(::stdexec::get_env(__self.__get_receiver()))>;   \
+    using __op_t = ::stdexec::connect_result_t<                                \
+        __sndr_t, ::static_coro::detail::resume_receiver<__self_t>>;        \
+    constexpr std::size_t __error_size =                                       \
+        ::static_coro::detail::error_trait<                                 \
+            ::stdexec::error_types_of_t<__sndr_t, __env_t>>::size;             \
+    constexpr std::size_t __error_align =                                      \
+        ::static_coro::detail::error_trait<                                 \
+            ::stdexec::error_types_of_t<__sndr_t, __env_t>>::align;            \
+    static_assert(__error_size <= STATIC_CORO_MAX_ERROR_SIZE);                 \
+    static_assert(__error_align <= alignof(std::max_align_t));                 \
+    constexpr bool __sends_error = ::static_coro::detail::error_trait<      \
+        ::stdexec::error_types_of_t<__sndr_t, __env_t>>::has_error;            \
+    constexpr bool __sends_stop = ::stdexec::sends_stopped<__sndr_t, __env_t>; \
+    if constexpr (__self_t::__probe_op_state_size()) {                         \
+      __self.__op_storage_info()->size = sizeof(__op_t);                       \
+      __self.__op_storage_info()->align = alignof(__op_t);                     \
+      return;                                                                  \
+    } else if (__self.__state() == (__LINE__ - __coro_start_line__)) {         \
+      std::destroy_at(                                                         \
+          static_cast<__op_t*>(static_cast<void*>(__self.__get_storage())));   \
+      if constexpr (__sends_stop) {                                            \
+        if (__self.__stopped()) {                                              \
+          ::stdexec::set_stopped(std::move(__self.__get_receiver()));          \
+          __coro_guard__.dismiss();                                            \
+          return;                                                              \
+        }                                                                      \
+      } else {                                                                 \
+        if (__self.__stopped()) [[unlikely]]                                   \
+          std::terminate();                                                    \
+      }                                                                        \
+      if constexpr (__sends_error) {                                           \
+        if (__self.__failed()) {                                               \
+          __self.__dispatch_error();                                           \
+          __coro_guard__.dismiss();                                            \
+          return;                                                              \
+        }                                                                      \
+      } else {                                                                 \
+        if (__self.__failed()) [[unlikely]]                                    \
+          std::terminate();                                                    \
+      }                                                                        \
+      __self.__set_state(0);                                                   \
+    } else {                                                                   \
+      __self.__spawn((__VA_ARGS__));                                           \
+      __self.__set_state(__LINE__ - __coro_start_line__);                      \
+      __coro_guard__.dismiss();                                                \
+      return;                                                                  \
+    }                                                                          \
+  }
+
+#define STATIC_CORO_RETURN_VALUE(...)                                     \
+  {                                                                          \
+    ::stdexec::set_value(std::move(__self.__get_receiver()), (__VA_ARGS__)); \
+    __coro_guard__.dismiss();                                                \
+    return;                                                                  \
+  }
 
 #define STATIC_CORO_RETURN                                 \
-    { ::stdexec::set_value(std::move(this->get_receiver())); \
-    return; }
+  {                                                           \
+    ::stdexec::set_value(std::move(__self.__get_receiver())); \
+    __coro_guard__.dismiss();                                 \
+    return;                                                   \
+  }
 
-#define STATIC_CORO_AWAIT(__S_)                                                                                                        \
-    case __LINE__:                                                                                                                     \
-    {                                                                                                                                  \
-        using __env_t = std::decay_t<decltype(::stdexec::get_env(this->get_receiver()))>;                                              \
-        using __sndr_t = std::decay_t<decltype((__S_))>;                                                                               \
-        using __op_t = ::stdexec::connect_result_t<__sndr_t, ::static_coro::detail::resume_receiver<std::decay_t<decltype(*this)>>>;   \
-        constexpr std::size_t __error_size = ::static_coro::detail::error_trait<stdexec::error_types_of_t<__sndr_t, __env_t>>::size;   \
-        constexpr std::size_t __error_align = ::static_coro::detail::error_trait<stdexec::error_types_of_t<__sndr_t, __env_t>>::align; \
-        static_assert(__error_size <= STATIC_CORO_MAX_ERROR_SIZE);                                                                     \
-        static_assert(__error_align <= alignof(std::max_align_t));                                                                     \
-        constexpr bool __sends_error = ::static_coro::detail::error_trait<stdexec::error_types_of_t<__sndr_t, __env_t>>::has_error; \
-        constexpr bool __sends_stop = ::stdexec::sends_stopped<__sndr_t, __env_t>;                                                     \
-        if constexpr (__ProbeOpStateSize)                                                                                              \
-        {                                                                                                                              \
-            __OpStorageInfo->size = sizeof(__op_t);                                                                                    \
-            __OpStorageInfo->align = alignof(__op_t);                                                                                  \
-            return;                                                                                                                    \
-        }                                                                                                                              \
-        else if (__coro_resume_point__ == __LINE__)                                                                                    \
-        {                                                                                                                              \
-            std::destroy_at(static_cast<__op_t *>(static_cast<void *>(this->__get_storage())));                                        \
-            if constexpr (__sends_stop)                                                                                                \
-            {                                                                                                                          \
-                if (this->__stopped())                                                                                                 \
-                {                                                                                                                      \
-                    ::stdexec::set_stopped(std::move(this->get_receiver()));                                                           \
-                    return;                                                                                                            \
-                }                                                                                                                      \
-            }                                                                                                                          \
-            else                                                                                                                       \
-            {                                                                                                                          \
-                if (this->__stopped()) [[unlikely]]                                                                                    \
-                    std::terminate();                                                                                                  \
-            }                                                                                                                          \
-            if constexpr (__sends_error)                                                                                               \
-            {                                                                                                                          \
-                if (this->__failed())                                                                                                  \
-                {                                                                                                                      \
-                    this->__dispatch_error();                                                                                          \
-                    return;                                                                                                            \
-                }                                                                                                                      \
-            }                                                                                                                          \
-            else                                                                                                                       \
-            {                                                                                                                          \
-                if (this->__failed()) [[unlikely]]                                                                                     \
-                    std::terminate();                                                                                                  \
-            }                                                                                                                          \
-            __coro_resume_point__ = 0;                                                                                                 \
-        }                                                                                                                              \
-        else                                                                                                                           \
-        {                                                                                                                              \
-            this->__spawn((__S_));                                                                                                     \
-            this->__set_state(__LINE__);                                                                                               \
-            return;                                                                                                                    \
-        }                                                                                                                              \
+#define STATIC_CORO_THROW(__E_)                                    \
+  {                                                                   \
+    ::stdexec::set_error(std::move(__self.__get_receiver()), (__E_)); \
+    __coro_guard__.dismiss();                                         \
+    return;                                                           \
+  }
+
+#define STATIC_CORO_STOP                                     \
+  {                                                             \
+    ::stdexec::set_stopped(std::move(__self.__get_receiver())); \
+    __coro_guard__.dismiss();                                   \
+    return;                                                     \
+  }
+
+/*
+#include <cstdio>
+
+struct my_op {
+  int max = 100;
+  int i = 0;
+  unsigned long sum = 0;
+
+  // call by the library at compile-time
+  my_op() = default;
+
+  my_op(int x) : max(x) {}
+
+  static constexpr void resume(auto& ctx) {
+    STATIC_CORO_BEGIN(ctx)
+    for (; ctx.i < ctx.max; ++ctx.i) {
+      STATIC_CORO_AWAIT(stdexec::just(ctx.i + 1) |
+                           stdexec::then([&](int x) { ctx.sum += x; }));
     }
+    STATIC_CORO_RETURN_VALUE(ctx.sum);
+    STATIC_CORO_END
+  }
+};
+
+struct my_receiver {
+  using receiver_concept = stdexec::receiver_tag;
+
+  void set_value(unsigned long x) noexcept { std::printf("%lu\n", x); }
+
+  void set_stopped() noexcept {}
+
+  //   void set_error(auto e) noexcept {
+  //     std::printf("unhandled exception\n");
+  //   }
+};
+
+void test() {
+  using sig =
+      stdexec::completion_signatures<stdexec::set_value_t(unsigned long)>;
+  auto sndr = static_coro::make_sender<my_op, sig>(699);
+
+  //   auto sndr = static_coro::make_sender_with_context<
+  //       std::tuple<int, int, unsigned long>, sig>(
+  //       [](auto& ctx) constexpr {
+  //         auto& [i, max, sum] = ctx.context();
+  //         STATIC_CORO_BEGIN(ctx)
+  //         // return;
+  //         // throw std::runtime_error{"error frome resume"};
+  //         for (; i < max; ++i) {
+  //           STATIC_CORO_AWAIT(stdexec::just(i + 1) |
+  //                                stdexec::then([&](int x) noexcept { sum +=
+  //                                x; }));
+  //         }
+  //         STATIC_CORO_RETURN_VALUE(sum);
+  //         STATIC_CORO_END
+  //       },
+  //       0, 619, 0);
+
+  // auto [sum] = stdexec::sync_wait(std::move(sndr)).value();
+  // std::cout << sum << '\n';
+
+  auto op = stdexec::connect(std::move(sndr), my_receiver{});
+  std::printf("%zu\n", sizeof(op));
+  stdexec::start(op);
+}
+
+int main() {
+  test();
+}
+*/

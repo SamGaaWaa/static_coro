@@ -13,87 +13,16 @@ C++20 static coroutine without heap allocation.
 `static_coro` is header-only. Include `static_coro.hpp` and link against
 `static_coro::static_coro`.
 
-A static coroutine lives inside an operation state that derives from
-`static_coro::operation_state_base`. All state that must survive across
-suspension points is stored in members of the operation state; the coroutine
-body cannot declare local variables. Construct the operation state through
-`static_coro::make_op` in `connect`.
+Define a functor with a `static constexpr void resume(auto& ctx) noexcept`
+member; the library generates the sender and operation state:
 
 ```cpp
 #include <static_coro.hpp>
 
 #include <cstdint>
 #include <iostream>
-#include <optional>
-#include <type_traits>
-#include <utility>
 
-struct sum_sender
-{
-    using sender_concept = stdexec::sender_tag;
-    using completion_signatures =
-        stdexec::completion_signatures<stdexec::set_value_t(std::uint64_t)>;
-
-    template <class R>
-    struct coro_op : static_coro::operation_state_base<coro_op<R>>
-    {
-        std::optional<R> r; // Optional so that the probe can default-construct.
-        int i = 0;
-        std::uint64_t sum = 0;
-
-        STATIC_CORO_BEGIN
-            for (; i < 10; ++i)
-            {
-                STATIC_CORO_AWAIT(stdexec::just(i + 1) |
-                                  stdexec::then([this](int x) noexcept { sum += x; }));
-            }
-            STATIC_CORO_RETURN_VALUE(sum)
-        STATIC_CORO_END
-
-        consteval coro_op() = default;
-
-        template <class _R>
-        coro_op(_R &&rr) : r(std::in_place, std::forward<_R>(rr))
-        {
-        }
-
-        auto &get_receiver() noexcept { return *r; }
-    };
-
-    template <class R>
-    stdexec::operation_state auto connect(R &&r) &&
-    {
-        return static_coro::make_op<coro_op<std::decay_t<R>>>(std::forward<R>(r));
-    }
-};
-
-int main()
-{
-    auto [sum] = stdexec::sync_wait(sum_sender{}).value();
-    std::cout << sum << '\n'; // 55
-}
-```
-
-The coroutine body is enclosed by `STATIC_CORO_BEGIN` and `STATIC_CORO_END`.
-`STATIC_CORO_AWAIT(sender)` suspends until the sender completes; errors and
-stopping propagate to the receiver. Use `STATIC_CORO_RETURN`,
-`STATIC_CORO_RETURN_VALUE`, `STATIC_CORO_THROW`, or `STATIC_CORO_STOP` to
-complete the enclosing receiver. The same example is available in
-[`examples/sum.cpp`](examples/sum.cpp).
-
-## Usage (v2, C++20)
-
-`static_coro_v2.hpp` provides a simplified API based on C++20 abbreviated
-function templates. You only define a functor (or a stateless lambda with a
-context); the library generates the sender and operation state.
-
-```cpp
-#include <static_coro_v2.hpp>
-
-#include <cstdint>
-#include <iostream>
-
-using sum_signatures = static_coro_v2::completion_signatures<
+using sum_signatures = static_coro::completion_signatures<
     stdexec::set_value_t(std::uint64_t)>;
 
 struct sum_work
@@ -103,23 +32,23 @@ struct sum_work
 
     static constexpr void resume(auto &ctx) noexcept
     {
-        STATIC_CORO_V2_BEGIN(ctx)
+        STATIC_CORO_BEGIN(ctx)
         for (; ctx.i < 10; ++ctx.i)
         {
-            STATIC_CORO_V2_AWAIT(stdexec::just(ctx.i) |
-                                 stdexec::then([&ctx](int v) noexcept {
-                                     ctx.sum += static_cast<std::uint64_t>(v);
-                                 }));
+            STATIC_CORO_AWAIT(stdexec::just(ctx.i) |
+                              stdexec::then([&ctx](int v) noexcept {
+                                  ctx.sum += static_cast<std::uint64_t>(v);
+                              }));
         }
-        STATIC_CORO_V2_RETURN_VALUE(ctx.sum)
-        STATIC_CORO_V2_END
+        STATIC_CORO_RETURN_VALUE(ctx.sum)
+        STATIC_CORO_END
     }
 };
 
 int main()
 {
     auto [sum] = stdexec::sync_wait(
-                     static_coro_v2::make_sender<sum_work, sum_signatures>())
+                     static_coro::make_sender<sum_work, sum_signatures>())
                      .value();
     std::cout << sum << '\n'; // 45
 }
@@ -130,7 +59,7 @@ arguments and constructs the functor in place from the function arguments, so
 the functor does not need to be movable or copyable:
 
 ```cpp
-auto sndr = static_coro_v2::make_sender<work, sigs>(constructor_arg1, ...);
+auto sndr = static_coro::make_sender<work, sigs>(constructor_arg1, ...);
 ```
 
 The completion signatures are used verbatim. They must list every value, error,
@@ -146,19 +75,19 @@ The context holds the coroutine state and is constructed in place from
 `ctx_args`:
 
 ```cpp
-auto sndr = static_coro_v2::make_sender_with_context<
+auto sndr = static_coro::make_sender_with_context<
     std::tuple<int, int, std::uint64_t>, sigs>(
     [](auto &ctx) constexpr noexcept {
         auto &[i, max, sum] = ctx.context();
-        STATIC_CORO_V2_BEGIN(ctx)
+        STATIC_CORO_BEGIN(ctx)
         for (; i < max; ++i) {
-            STATIC_CORO_V2_AWAIT(stdexec::just(i + 1) |
-                                 stdexec::then([&](int v) noexcept {
-                                     sum += static_cast<std::uint64_t>(v);
-                                 }));
+            STATIC_CORO_AWAIT(stdexec::just(i + 1) |
+                              stdexec::then([&](int v) noexcept {
+                                  sum += static_cast<std::uint64_t>(v);
+                              }));
         }
-        STATIC_CORO_V2_RETURN_VALUE(sum)
-        STATIC_CORO_V2_END
+        STATIC_CORO_RETURN_VALUE(sum)
+        STATIC_CORO_END
     },
     0, 10, 0);
 ```
@@ -175,17 +104,17 @@ Requirements:
 - The functor must provide `static constexpr void resume(auto &ctx) noexcept`
 - For `make_sender_with_context`, the lambda must be stateless and the context
   must be default-initializable
-- Its state must be usable in a constant expression because it is probed at
-  compile time
+- The functor/context state must be usable in a constant expression because it
+  is probed at compile time
 - `resume` must be `constexpr` and `noexcept`
 - Awaited error types must fit in `STATIC_CORO_MAX_ERROR_SIZE` (32 bytes by
   default) and satisfy the alignment limit
-- State that must survive an await belongs in the functor, not in locals
+- State that must survive an await belongs in the functor/context, not in
+  locals
+- Pass the operation-state argument to `STATIC_CORO_BEGIN`, for example
+  `STATIC_CORO_BEGIN(ctx)`
 
-Link against `static_coro::v2`. The same thread-safety rules as below apply.
-`static_coro_v2.hpp` is self-contained and does not include any other
-static_coro header. The complete example is in
-[`examples/sum_v2.cpp`](examples/sum_v2.cpp).
+The complete example is in [`examples/sum.cpp`](examples/sum.cpp).
 
 ## Thread safety
 
@@ -232,27 +161,21 @@ cmake -B build -DSTATIC_CORO_FETCH_STDEXEC=OFF -DCMAKE_PREFIX_PATH=/path/to/stde
 
 ## Tests
 
-The test suite uses GoogleTest, which is downloaded automatically when it cannot be
-found. It covers:
+The test suite uses GoogleTest, which is downloaded automatically when it cannot
+be found. It covers:
 
-- compile-time checks that a coroutine can await many different sender kinds and
-  that the coroutine sender can be composed with `then`, `let_value`, `when_all`,
-  `continues_on`, and `starts_on`
-- runtime completion through the value, error, and stopped channels, both
-  synchronously and asynchronously
-- propagation of the receiver's stop token into awaited senders
-- stack stability over one million awaits
-- the v2 functor API, including value/error/stopped completion, asynchronous
-  resumption, stop-token forwarding, nesting, and composition
+- value, error, and stopped completion, including arbitrary error types such as
+  `int`, `std::error_code`, and custom structs
+- synchronous and asynchronous resumption, mixed sync/async execution, and
+  stop-token forwarding
+- immovable functors constructed in place from `make_sender` arguments
+- stateless/context lambdas via `make_sender_with_context`, including immovable
+  context objects
+- composition with sender adaptors (`then`, `when_all`) and nested coroutines
+- no-await coroutines and multiple await sender types
 
 ```sh
 ctest --test-dir build --output-on-failure
-```
-
-A small coroutine-switch overhead benchmark is built alongside the tests:
-
-```sh
-./build/tests/static_coro_benchmark_switch [iterations]
 ```
 
 ## Installing and consuming

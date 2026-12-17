@@ -1,0 +1,14 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(stdexec CONFIG)
+
+include("${CMAKE_CURRENT_LIST_DIR}/static_coroTargets.cmake")
+
+# static_coro headers include <stdexec/execution.hpp> directly.
+set_property(
+    TARGET static_coro::static_coro
+    APPEND PROPERTY INTERFACE_LINK_LIBRARIES STDEXEC::stdexec
+)
+
+check_required_components(static_coro)

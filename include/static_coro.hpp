@@ -84,7 +84,8 @@
  * example integers, pointers, or other literal types). This follows from the
  * compile-time probe.
  * @li The functor must provide
- * @c static constexpr void resume(auto& ctx) noexcept.
+ * @c static constexpr void resume(auto& ctx). It may be @c noexcept, or it
+ * may throw; see @par Exceptions.
  * @li Pass the operation-state argument to @c STATIC_CORO_BEGIN, for
  * example @c STATIC_CORO_BEGIN(ctx).
  * @li Awaited error types must fit in @c STATIC_CORO_MAX_ERROR_SIZE (32 bytes
@@ -113,6 +114,39 @@
  * auto sndr = static_coro::make_sender<work, sigs>();
  * // or, to pass constructor arguments to work:
  * auto sndr2 = static_coro::make_sender<work, sigs>(42);
+ * @endcode
+ *
+ * @par Exceptions
+ *
+ * @c resume does not need to be @c noexcept. If it throws, static_coro catches
+ * the exception and forwards it to the receiver with @c stdexec::set_error
+ * using @c std::current_exception(). When @c resume can throw, include
+ * @c stdexec::set_error_t(std::exception_ptr) in the sender's completion
+ * signatures.
+ *
+ * If the receiver does not support @c set_error with
+ * @c std::exception_ptr (for example a receiver whose sender only declares
+ * value and stopped completions), the exception cannot be delivered and
+ * @c std::terminate() is called.
+ *
+ * @code
+ * struct maybe_throw {
+ *   bool fail = false;
+ *
+ *   static constexpr void resume(auto& ctx) {
+ *     STATIC_CORO_BEGIN(ctx)
+ *     if (ctx.fail)
+ *       throw std::runtime_error("boom");
+ *     STATIC_CORO_RETURN_VALUE(42)
+ *     STATIC_CORO_END
+ *   }
+ * };
+ *
+ * using sigs = static_coro::completion_signatures<
+ *     stdexec::set_value_t(int),
+ *     stdexec::set_error_t(std::exception_ptr)>;
+ *
+ * auto sndr = static_coro::make_sender<maybe_throw, sigs>();
  * @endcode
  *
  * @par Context lambdas
@@ -145,6 +179,8 @@
  * The lambda must be stateless (default-initializable); the context type must
  * be default-initializable for probing and constructible from the extra
  * arguments. The context itself does not need to be movable or copyable.
+ * The lambda may also throw; the same exception propagation rules as above
+ * apply.
  *
  * @par Thread safety
  *
@@ -737,8 +773,8 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
           static_cast<__op_t*>(static_cast<void*>(__self.__get_storage())));   \
       if constexpr (__sends_stop) {                                            \
         if (__self.__stopped()) {                                              \
-          ::stdexec::set_stopped(std::move(__self.__get_receiver()));          \
           __coro_guard__.dismiss();                                            \
+          ::stdexec::set_stopped(std::move(__self.__get_receiver()));          \
           return;                                                              \
         }                                                                      \
       } else {                                                                 \
@@ -747,8 +783,8 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
       }                                                                        \
       if constexpr (__sends_error) {                                           \
         if (__self.__failed()) {                                               \
-          __self.__dispatch_error();                                           \
           __coro_guard__.dismiss();                                            \
+          __self.__dispatch_error();                                           \
           return;                                                              \
         }                                                                      \
       } else {                                                                 \
@@ -766,29 +802,29 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
 
 #define STATIC_CORO_RETURN_VALUE(...)                                     \
   {                                                                          \
-    ::stdexec::set_value(std::move(__self.__get_receiver()), (__VA_ARGS__)); \
     __coro_guard__.dismiss();                                                \
+    ::stdexec::set_value(std::move(__self.__get_receiver()), (__VA_ARGS__)); \
     return;                                                                  \
   }
 
 #define STATIC_CORO_RETURN                                 \
   {                                                           \
-    ::stdexec::set_value(std::move(__self.__get_receiver())); \
     __coro_guard__.dismiss();                                 \
+    ::stdexec::set_value(std::move(__self.__get_receiver())); \
     return;                                                   \
   }
 
 #define STATIC_CORO_THROW(__E_)                                    \
   {                                                                   \
-    ::stdexec::set_error(std::move(__self.__get_receiver()), (__E_)); \
     __coro_guard__.dismiss();                                         \
+    ::stdexec::set_error(std::move(__self.__get_receiver()), (__E_)); \
     return;                                                           \
   }
 
 #define STATIC_CORO_STOP                                     \
   {                                                             \
-    ::stdexec::set_stopped(std::move(__self.__get_receiver())); \
     __coro_guard__.dismiss();                                   \
+    ::stdexec::set_stopped(std::move(__self.__get_receiver())); \
     return;                                                     \
   }
 

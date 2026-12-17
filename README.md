@@ -13,8 +13,9 @@ C++20 static coroutine without heap allocation.
 `static_coro` is header-only. Include `static_coro.hpp` and link against
 `static_coro::static_coro`.
 
-Define a functor with a `static constexpr void resume(auto& ctx) noexcept`
-member; the library generates the sender and operation state:
+Define a functor with a `static constexpr void resume(auto& ctx)` member; the
+library generates the sender and operation state. The function may be
+`noexcept`, or it may throw (see [Exceptions](#exceptions)).
 
 ```cpp
 #include <static_coro.hpp>
@@ -101,12 +102,13 @@ Requirements:
 - The functor must be default-constructible (only for compile-time probing) and
   constructible from the arguments passed to `make_sender`; it may delete copy
   and move constructors
-- The functor must provide `static constexpr void resume(auto &ctx) noexcept`
+- The functor must provide `static constexpr void resume(auto &ctx)`;
+  `noexcept` is optional
 - For `make_sender_with_context`, the lambda must be stateless and the context
   must be default-initializable
 - The functor/context state must be usable in a constant expression because it
   is probed at compile time
-- `resume` must be `constexpr` and `noexcept`
+- `resume` must be `constexpr`, and may either be `noexcept` or throw
 - Awaited error types must fit in `STATIC_CORO_MAX_ERROR_SIZE` (32 bytes by
   default) and satisfy the alignment limit
 - State that must survive an await belongs in the functor/context, not in
@@ -115,6 +117,40 @@ Requirements:
   `STATIC_CORO_BEGIN(ctx)`
 
 The complete example is in [`examples/sum.cpp`](examples/sum.cpp).
+
+### Exceptions
+
+`resume` does not need to be `noexcept`. If it throws, `static_coro` catches the
+exception and forwards it to the receiver with `stdexec::set_error` using
+`std::current_exception()`. When `resume` can throw, include
+`stdexec::set_error_t(std::exception_ptr)` in the completion signatures.
+
+```cpp
+struct maybe_throw {
+    bool fail = false;
+
+    static constexpr void resume(auto &ctx) {
+        STATIC_CORO_BEGIN(ctx)
+        if (ctx.fail)
+            throw std::runtime_error("boom");
+        STATIC_CORO_RETURN_VALUE(42)
+        STATIC_CORO_END
+    }
+};
+
+using sigs = static_coro::completion_signatures<
+    stdexec::set_value_t(int),
+    stdexec::set_error_t(std::exception_ptr)>;
+
+auto sndr = static_coro::make_sender<maybe_throw, sigs>();
+```
+
+If the receiver does not support `set_error` with `std::exception_ptr` (for
+example a receiver whose sender only declares value and stopped completions),
+the exception cannot be delivered and `std::terminate()` is called.
+
+The same rules apply to lambdas passed to `make_sender_with_context`: the lambda
+may throw and the exception is propagated through `resume`.
 
 ## Thread safety
 
@@ -173,6 +209,10 @@ be found. It covers:
   context objects
 - composition with sender adaptors (`then`, `when_all`) and nested coroutines
 - no-await coroutines and multiple await sender types
+- exceptions thrown from `resume` (before and after an await, and from context
+  lambdas) propagating through `set_error(std::exception_ptr)`
+- termination when a throwing `resume` has a receiver without
+  `set_error(std::exception_ptr)` support (death test)
 
 ```sh
 ctest --test-dir build --output-on-failure

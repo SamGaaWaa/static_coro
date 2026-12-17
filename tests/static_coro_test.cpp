@@ -528,4 +528,107 @@ TEST(StaticCoro, ContextImmovableStruct)
     EXPECT_EQ(sum, 55u);
 }
 
+using throwing_signatures = static_coro::completion_signatures<
+    stdexec::set_value_t(int),
+    stdexec::set_error_t(std::exception_ptr)>;
+
+struct throw_before_await_work
+{
+    static constexpr void resume(auto &ctx)
+    {
+        STATIC_CORO_BEGIN(ctx)
+        throw std::runtime_error("before await");
+        STATIC_CORO_RETURN_VALUE(0)
+        STATIC_CORO_END
+    }
+};
+
+struct throw_after_await_work
+{
+    static constexpr void resume(auto &ctx)
+    {
+        STATIC_CORO_BEGIN(ctx)
+        STATIC_CORO_AWAIT(stdexec::just(1));
+        throw std::runtime_error("after await");
+        STATIC_CORO_RETURN_VALUE(0)
+        STATIC_CORO_END
+    }
+};
+
+TEST(StaticCoro, ThrowingResumeBeforeAwaitPropagates)
+{
+    try
+    {
+        (void)stdexec::sync_wait(
+            static_coro::make_sender<throw_before_await_work, throwing_signatures>());
+        FAIL() << "expected an exception";
+    }
+    catch (std::runtime_error const &e)
+    {
+        EXPECT_EQ(std::string(e.what()), "before await");
+    }
+}
+
+TEST(StaticCoro, ThrowingResumeAfterAwaitPropagates)
+{
+    try
+    {
+        (void)stdexec::sync_wait(
+            static_coro::make_sender<throw_after_await_work, throwing_signatures>());
+        FAIL() << "expected an exception";
+    }
+    catch (std::runtime_error const &e)
+    {
+        EXPECT_EQ(std::string(e.what()), "after await");
+    }
+}
+
+TEST(StaticCoro, ContextLambdaThrowPropagates)
+{
+    auto sndr = static_coro::make_sender_with_context<
+        std::tuple<>,
+        throwing_signatures>(
+        [](auto &ctx) constexpr
+        {
+            STATIC_CORO_BEGIN(ctx)
+            throw std::runtime_error("context");
+            STATIC_CORO_RETURN_VALUE(0)
+            STATIC_CORO_END
+        });
+
+    try
+    {
+        (void)stdexec::sync_wait(std::move(sndr));
+        FAIL() << "expected an exception";
+    }
+    catch (std::runtime_error const &e)
+    {
+        EXPECT_EQ(std::string(e.what()), "context");
+    }
+}
+
+struct value_only_receiver
+{
+    using receiver_concept = stdexec::receiver_tag;
+
+    void set_value(int) noexcept {}
+    void set_stopped() noexcept {}
+    auto get_env() const noexcept { return stdexec::env<>{}; }
+};
+
+#if GTEST_HAS_DEATH_TEST
+void start_throwing_sender_without_error_support()
+{
+    auto sndr =
+        static_coro::make_sender<throw_before_await_work, int_signatures>();
+    auto op = stdexec::connect(std::move(sndr), value_only_receiver{});
+    stdexec::start(op);
+}
+
+TEST(StaticCoroDeathTest, ThrowingResumeWithoutErrorSupportTerminates)
+{
+    EXPECT_DEATH(start_throwing_sender_without_error_support(), "");
+}
+#endif
+
 } // namespace

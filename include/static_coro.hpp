@@ -585,9 +585,9 @@ struct context_wrapper {
  */
 template <class Functor, class R, detail::storage K>
 struct operation : Functor,
-                   detail::operation_state_base<operation<Functor, R, K>>,
-                    detail::buf_holder<K, Functor, R>,
-                   detail::probe_support<K == detail::storage::none> {
+                   detail::buf_holder<K, Functor, R>,
+                   detail::probe_support<K == detail::storage::none>,
+                   detail::operation_state_base<operation<Functor, R, K>> {
   constexpr operation() = default;
 
   template <class RR, class... Args>

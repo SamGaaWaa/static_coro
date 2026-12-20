@@ -439,6 +439,25 @@ TEST(StaticCoro, Composition)
     EXPECT_EQ(b, 4950u);
 }
 
+TEST(StaticCoro, CompositionEmplacesOperationState)
+{
+    auto [value] = stdexec::sync_wait(
+                       stdexec::continues_on(
+                           static_coro::make_sender<sum_work, value_signatures>(),
+                           stdexec::inline_scheduler{}))
+                       .value();
+    EXPECT_EQ(value, 4950u);
+
+    auto [let_value] = stdexec::sync_wait(
+                           stdexec::let_value(
+                               static_coro::make_sender<sum_work, value_signatures>(),
+                               [](std::uint64_t v) noexcept {
+                                   return stdexec::just(v + 1);
+                               }))
+                           .value();
+    EXPECT_EQ(let_value, 4951u);
+}
+
 TEST(StaticCoro, Nested)
 {
     auto [value] = stdexec::sync_wait(

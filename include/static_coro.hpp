@@ -198,6 +198,19 @@ using completion_signatures = stdexec::completion_signatures<Sigs...>;
 
 namespace detail {
 
+// Storage kind of an operation state:
+// - none: probe state, no buffer
+// - inplace: buffer is a member of the operation state
+// - heap: fallback path with a heap-allocated buffer
+enum class storage { none, inplace, heap };
+
+} // namespace detail
+
+template <class Functor, class R, detail::storage K>
+struct operation;
+
+namespace detail {
+
 struct op_info {
   std::size_t size = 0;
   std::size_t align = 0;
@@ -280,107 +293,6 @@ struct drive_state {
   const error_handler_t* error_handler = nullptr;
 };
 
-template <class Op, bool Inplace>
-struct op_with_storage;
-
-template <class Op>
-struct op_with_storage<Op, true> {
-  using operation_state_concept = stdexec::operation_state_tag;
-
-  static constexpr auto _op_info = Op::__probe_storage_size();
-
-  // The in-place tag keeps this constructor from being selected when
-  // stdexec emplaces a composed operation state through __emplace_from; the
-  // conversion to op_with_storage then uses copy elision instead.
-  template <class... Args>
-  constexpr op_with_storage(std::in_place_t, Args&&... args)
-      : op(std::forward<Args>(args)...) {
-    op.__set_storage(buf);
-  }
-
-  constexpr void start() & noexcept { stdexec::start(op); }
-
-  Op op;
-  alignas(_op_info.second) std::uint8_t buf[_op_info.first];
-};
-
-template <class Op>
-struct op_with_storage<Op, false> {
-  using operation_state_concept = stdexec::operation_state_tag;
-
-  template <class... Args>
-  constexpr op_with_storage(std::in_place_t, Args&&... args)
-      : op(std::forward<Args>(args)...) {
-    auto [op_size, _] = Op::__probe_storage_size();
-    this->total = op_size;
-  }
-
-  constexpr ~op_with_storage() {
-    auto* p = op.__get_storage();
-    if (!p)
-      return;
-    if constexpr (requires {
-                    stdexec::get_allocator(
-                        stdexec::get_env(op.__get_receiver()));
-                  }) {
-      auto alloc =
-          stdexec::get_allocator(stdexec::get_env(op.__get_receiver()));
-      using alloc_t = typename std::allocator_traits<
-          decltype(alloc)>::template rebind_traits<std::uint8_t>;
-      alloc_t a{alloc};
-      alloc_t::deallocate(a, p, this->total);
-    } else {
-      delete[] static_cast<std::uint8_t*>(p);
-    }
-  }
-
-  constexpr void start() & noexcept {
-    STDEXEC_TRY {
-      if constexpr (requires {
-                      stdexec::get_allocator(
-                          stdexec::get_env(op.__get_receiver()));
-                    }) {
-        auto alloc =
-            stdexec::get_allocator(stdexec::get_env(op.__get_receiver()));
-        using alloc_t = typename std::allocator_traits<
-            decltype(alloc)>::template rebind_traits<std::uint8_t>;
-        alloc_t a{alloc};
-        auto* p = alloc_t::allocate(a, this->total);
-        op.__set_storage(p);
-      } else {
-        auto* p = new std::uint8_t[this->total];
-        op.__set_storage(p);
-      }
-    }
-    STDEXEC_CATCH_ALL {
-      if constexpr (requires {
-                      stdexec::set_error(std::move(op.__get_receiver()),
-                                         std::current_exception());
-                    }) {
-        stdexec::set_error(std::move(op.__get_receiver()),
-                           std::current_exception());
-        return;
-      } else
-        std::terminate();
-    }
-    stdexec::start(op);
-  }
-
-  Op op;
-  std::size_t total = 0;
-};
-
-template <class Op, class... Args>
-constexpr auto make_op(Args&&... args) {
-#if STATIC_CORO_USE_INPLACE_STORAGE
-  static_assert(std::is_default_constructible_v<Op>,
-                "Operation state should be default constructible.");
-  return op_with_storage<Op, true>(std::in_place, std::forward<Args>(args)...);
-#else
-  return op_with_storage<Op, false>(std::in_place, std::forward<Args>(args)...);
-#endif
-}
-
 template <class Op>
 struct resume_receiver {
   using receiver_concept = stdexec::receiver_tag;
@@ -435,6 +347,85 @@ struct probe_support<false> {
   }
 };
 
+// Three-state storage holder inherited by operation:
+// - none: no buffer (compile-time probe)
+// - inplace: buffer is a member of the operation state (no pointer)
+// - heap: fallback path with a heap-allocated buffer
+template <storage K, class F, class R>
+struct buf_holder;
+
+template <class F, class R>
+struct buf_holder<storage::none, F, R> {};
+
+template <class F, class R>
+struct buf_holder<storage::inplace, F, R> {
+  static constexpr auto info =
+      operation<F, R, storage::none>::__probe_storage_size();
+  alignas(info.second) std::uint8_t buf[info.first];
+
+  constexpr std::uint8_t* __get_storage() noexcept { return buf; }
+};
+
+template <class F, class R>
+struct buf_holder<storage::heap, F, R> {
+  std::uint8_t* buf = nullptr;
+  std::size_t total = 0;
+
+  constexpr std::uint8_t* __get_storage() noexcept { return buf; }
+
+  // MSVC has a bug with compile-time switch evaluation, so the heap fallback
+  // probes the frame size at runtime instead of using a static constexpr
+  // member.
+  void __init_storage_size() noexcept {
+    total = operation<F, R, storage::none>::__probe_storage_size().first;
+  }
+
+  constexpr bool __allocate(R& receiver) noexcept {
+    STDEXEC_TRY {
+      if constexpr (requires {
+                      stdexec::get_allocator(stdexec::get_env(receiver));
+                    }) {
+        auto alloc = stdexec::get_allocator(stdexec::get_env(receiver));
+        using alloc_t = typename std::allocator_traits<
+            decltype(alloc)>::template rebind_traits<std::uint8_t>;
+        alloc_t a{alloc};
+        buf = alloc_t::allocate(a, total);
+      } else {
+        buf = new std::uint8_t[total];
+      }
+    }
+    STDEXEC_CATCH_ALL {
+      if constexpr (requires {
+                      stdexec::set_error(std::move(receiver),
+                                         std::current_exception());
+                    }) {
+        stdexec::set_error(std::move(receiver), std::current_exception());
+        return false;
+      } else {
+        std::terminate();
+      }
+    }
+    return true;
+  }
+
+  constexpr void __deallocate(R& receiver) noexcept {
+    if (!buf)
+      return;
+    if constexpr (requires {
+                    stdexec::get_allocator(stdexec::get_env(receiver));
+                  }) {
+      auto alloc = stdexec::get_allocator(stdexec::get_env(receiver));
+      using alloc_t = typename std::allocator_traits<
+          decltype(alloc)>::template rebind_traits<std::uint8_t>;
+      alloc_t a{alloc};
+      alloc_t::deallocate(a, buf, total);
+    } else {
+      delete[] buf;
+    }
+    buf = nullptr;
+  }
+};
+
 template <class Derived>
 struct operation_state_base {
   using operation_state_concept = stdexec::operation_state_tag;
@@ -476,15 +467,15 @@ struct operation_state_base {
     _st->dispatch_error(static_cast<Derived*>(this)->__get_receiver());
   }
 
-  void start() & noexcept { drive(); }
+  void start() & noexcept {
+    if (!static_cast<Derived*>(this)->__prepare_storage())
+      return;
+    drive();
+  }
 
   bool __stopped() const noexcept { return _st->s == drive_state::stopped; }
 
   bool __failed() const noexcept { return _st->s == drive_state::failed; }
-
-  constexpr std::uint8_t* __get_storage() noexcept { return _storage; }
-
-  constexpr void __set_storage(std::uint8_t* storage) { _storage = storage; }
 
   constexpr std::uint32_t __state() const noexcept { return _value; }
 
@@ -502,14 +493,15 @@ struct operation_state_base {
     } g{this};
 
     op_t* op = nullptr;
+    std::uint8_t* storage = static_cast<Derived*>(this)->__get_storage();
     if constexpr (std::is_nothrow_invocable_v<stdexec::connect_t, S,
                                               resume_receiver<Derived>>)
-      op = new (_storage) op_t(stdexec::connect(
+      op = new (storage) op_t(stdexec::connect(
           std::forward<S>(sndr),
           resume_receiver<Derived>{static_cast<Derived*>(this)}));
     else {
       STDEXEC_TRY {
-        op = new (_storage) op_t(stdexec::connect(
+        op = new (storage) op_t(stdexec::connect(
             std::forward<S>(sndr),
             resume_receiver<Derived>{static_cast<Derived*>(this)}));
       }
@@ -538,7 +530,6 @@ struct operation_state_base {
   }
 
   drive_state* _st = nullptr;
-  std::uint8_t* _storage{};
   std::uint32_t _value : 31 = 0;
   std::uint32_t _spawning : 1 = 0;
 };
@@ -590,17 +581,38 @@ struct context_wrapper {
  * The functor is inherited by the operation state, so the reference passed to
  * @c Functor::resume refers to this derived type.
  */
-template <class Functor, class R, bool Probe>
+template <class Functor, class R, detail::storage K>
 struct operation : Functor,
-                   detail::operation_state_base<operation<Functor, R, Probe>>,
-                   detail::probe_support<Probe> {
+                   detail::operation_state_base<operation<Functor, R, K>>,
+                   detail::buf_holder<K, Functor, R>,
+                   detail::probe_support<K == detail::storage::none> {
   constexpr operation() = default;
 
   template <class RR, class... Args>
-    requires std::constructible_from<Functor, Args...>
-  constexpr operation(RR&& rr, Args&&... args)
+    requires stdexec::receiver<std::decay_t<RR>> &&
+             std::constructible_from<Functor, Args...>
+  operation(RR&& rr, Args&&... args)
       : Functor(std::forward<Args>(args)...),
-        _r(std::in_place, std::forward<RR>(rr)) {}
+        _r(std::in_place, std::forward<RR>(rr)) {
+    if constexpr (K == detail::storage::heap) {
+      this->__init_storage_size();
+    }
+  }
+
+  constexpr ~operation() {
+    if constexpr (K == detail::storage::heap) {
+      if (_r)
+        this->__deallocate(*_r);
+    }
+  }
+
+  constexpr bool __prepare_storage() noexcept {
+    if constexpr (K == detail::storage::heap) {
+      return this->__allocate(*_r);
+    } else {
+      return true;
+    }
+  }
 
   constexpr void __resume() noexcept {
     if constexpr (noexcept(Functor::resume(*static_cast<operation*>(this)))) {
@@ -625,7 +637,7 @@ struct operation : Functor,
   constexpr auto& __get_receiver() noexcept { return *_r; }
 
   static constexpr std::pair<std::size_t, std::size_t> __probe_storage_size() {
-    using probe_op = operation<Functor, R, true>;
+    using probe_op = operation<Functor, R, detail::storage::none>;
 
     probe_op probe;
     ::static_coro::detail::op_info info;
@@ -667,11 +679,15 @@ struct basic_sender {
 
   template <class R>
   stdexec::operation_state auto connect(R&& rr) && {
-    using op_t = operation<Functor, std::decay_t<R>, false>;
+#if STATIC_CORO_USE_INPLACE_STORAGE
+    constexpr detail::storage storage_kind = detail::storage::inplace;
+#else
+    constexpr detail::storage storage_kind = detail::storage::heap;
+#endif
+    using op_t = operation<Functor, std::decay_t<R>, storage_kind>;
     return std::apply(
         [r = std::forward<R>(rr)]<class... _Args>(_Args&&... args) mutable {
-          return static_coro::detail::make_op<op_t>(
-              std::move(r), std::forward<_Args>(args)...);
+          return op_t(std::move(r), std::forward<_Args>(args)...);
         },
         std::move(args));
   }

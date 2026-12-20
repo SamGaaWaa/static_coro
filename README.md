@@ -103,7 +103,8 @@ Requirements:
   constructible from the arguments passed to `make_sender`; it may delete copy
   and move constructors
 - The functor must provide `static constexpr void resume(auto &ctx)`;
-  `noexcept` is optional
+  `noexcept` is optional but changes the exception contract (see
+  [Exceptions](#exceptions))
 - For `make_sender_with_context`, the lambda must be stateless and the context
   must be default-initializable
 - The functor/context state must be usable in a constant expression because it
@@ -120,10 +121,18 @@ The complete example is in [`examples/sum.cpp`](examples/sum.cpp).
 
 ### Exceptions
 
-`resume` does not need to be `noexcept`. If it throws, `static_coro` catches the
-exception and forwards it to the receiver with `stdexec::set_error` using
-`std::current_exception()`. When `resume` can throw, include
-`stdexec::set_error_t(std::exception_ptr)` in the completion signatures.
+Exception handling is determined by whether `resume` is declared `noexcept`:
+
+- If `resume` is `noexcept`, the receiver is not required to accept
+  `set_error(std::exception_ptr)`. No implicit `exception_ptr` completion is
+  generated. If an awaited sender completes with `std::exception_ptr`,
+  `std::terminate()` is called instead of propagating that error. Non-exception
+  error types are still forwarded normally.
+- If `resume` is not `noexcept`, the receiver must accept
+  `set_error(std::exception_ptr)`; otherwise compilation fails. Exceptions
+  thrown by `resume` are caught and forwarded with `stdexec::set_error` using
+  `std::current_exception()`. Add `stdexec::set_error_t(std::exception_ptr)` to
+  the sender's completion signatures.
 
 ```cpp
 struct maybe_throw {
@@ -145,12 +154,10 @@ using sigs = static_coro::completion_signatures<
 auto sndr = static_coro::make_sender<maybe_throw, sigs>();
 ```
 
-If the receiver does not support `set_error` with `std::exception_ptr` (for
-example a receiver whose sender only declares value and stopped completions),
-the exception cannot be delivered and `std::terminate()` is called.
-
-The same rules apply to lambdas passed to `make_sender_with_context`: the lambda
-may throw and the exception is propagated through `resume`.
+For lambdas passed to `make_sender_with_context`, `context_wrapper::resume` is
+conditionally `noexcept` based on the lambda invocation, so the same rules
+apply: a `noexcept` lambda does not require `exception_ptr` receiver support,
+while a non-`noexcept` lambda does.
 
 ## Thread safety
 
@@ -210,9 +217,14 @@ be found. It covers:
 - composition with sender adaptors (`then`, `when_all`) and nested coroutines
 - no-await coroutines and multiple await sender types
 - exceptions thrown from `resume` (before and after an await, and from context
-  lambdas) propagating through `set_error(std::exception_ptr)`
-- termination when a throwing `resume` has a receiver without
-  `set_error(std::exception_ptr)` support (death test)
+  lambdas) propagating through `set_error(std::exception_ptr)` when `resume` is
+  not `noexcept`
+- `noexcept resume` with receivers that do not support
+  `set_error(std::exception_ptr)`, including non-exception error forwarding
+- termination when a `noexcept resume` awaits a sender that completes with
+  `std::exception_ptr` (death tests for both functor and context lambda)
+- compile-fail tests verifying that non-`noexcept` functors and lambdas require
+  receivers to support `set_error(std::exception_ptr)`
 
 ```sh
 ctest --test-dir build --output-on-failure

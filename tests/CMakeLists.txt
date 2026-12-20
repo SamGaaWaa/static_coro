@@ -35,3 +35,30 @@ set_target_properties(
 
 include(GoogleTest)
 gtest_discover_tests(static_coro_tests)
+
+function(add_compile_fail_test target source)
+    add_executable(${target} EXCLUDE_FROM_ALL ${source})
+    target_link_libraries(${target} PRIVATE static_coro::static_coro)
+    set_target_properties(
+        ${target}
+        PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+    )
+    if(CMAKE_CONFIGURATION_TYPES)
+        set(config_args --config "$<CONFIG>")
+    else()
+        set(config_args)
+    endif()
+    add_test(
+        NAME ${target}
+        COMMAND
+            ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+            --target ${target} ${config_args}
+    )
+    set_tests_properties(${target} PROPERTIES WILL_FAIL TRUE)
+endfunction()
+
+add_compile_fail_test(static_coro_compile_fail_functor compile_fail_functor.cpp)
+add_compile_fail_test(static_coro_compile_fail_lambda compile_fail_lambda.cpp)

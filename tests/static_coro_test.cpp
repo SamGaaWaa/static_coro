@@ -104,11 +104,23 @@ struct explicit_value_work
 
 struct fail_work
 {
-    static constexpr void resume(auto &ctx) noexcept
+    static constexpr void resume(auto &ctx)
     {
         STATIC_CORO_BEGIN(ctx)
         STATIC_CORO_AWAIT(stdexec::just_error(
             std::make_exception_ptr(std::runtime_error("boom"))));
+        STATIC_CORO_RETURN_VALUE(0)
+        STATIC_CORO_END
+    }
+};
+
+struct noexcept_fail_work
+{
+    static constexpr void resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx)
+        STATIC_CORO_AWAIT(stdexec::just_error(
+            std::make_exception_ptr(std::runtime_error("noexcept"))));
         STATIC_CORO_RETURN_VALUE(0)
         STATIC_CORO_END
     }
@@ -630,23 +642,105 @@ struct value_only_receiver
 {
     using receiver_concept = stdexec::receiver_tag;
 
-    void set_value(int) noexcept {}
+    int *value = nullptr;
+
+    void set_value(int v) noexcept
+    {
+        if (value)
+            *value = v;
+    }
+
     void set_stopped() noexcept {}
     auto get_env() const noexcept { return stdexec::env<>{}; }
 };
 
+struct int_error_receiver
+{
+    using receiver_concept = stdexec::receiver_tag;
+
+    int *error = nullptr;
+
+    void set_value(int) noexcept {}
+    void set_error(int e) noexcept
+    {
+        if (error)
+            *error = e;
+    }
+    void set_stopped() noexcept {}
+    auto get_env() const noexcept { return stdexec::env<>{}; }
+};
+
+TEST(StaticCoro, NoexceptResumeAllowsValueOnlyReceiver)
+{
+    int value = 0;
+    auto op = stdexec::connect(
+        static_coro::make_sender<no_await_work, int_signatures>(),
+        value_only_receiver{&value});
+    stdexec::start(op);
+    EXPECT_EQ(value, 7);
+}
+
+TEST(StaticCoro, NoexceptResumeAllowsNonExceptionErrorWithoutExceptionPtrReceiver)
+{
+    int error = 0;
+    auto op = stdexec::connect(
+        static_coro::make_sender<int_error_work, int_error_signatures>(),
+        int_error_receiver{&error});
+    stdexec::start(op);
+    EXPECT_EQ(error, 42);
+}
+
+TEST(StaticCoro, NoexceptContextLambdaAllowsValueOnlyReceiver)
+{
+    int value = 0;
+    auto sndr = static_coro::make_sender_with_context<
+        std::tuple<>,
+        int_signatures>(
+        [](auto &ctx) constexpr noexcept
+        {
+            STATIC_CORO_BEGIN(ctx)
+            STATIC_CORO_RETURN_VALUE(11)
+            STATIC_CORO_END
+        });
+    auto op = stdexec::connect(std::move(sndr), value_only_receiver{&value});
+    stdexec::start(op);
+    EXPECT_EQ(value, 11);
+}
+
 #if GTEST_HAS_DEATH_TEST
-void start_throwing_sender_without_error_support()
+void start_noexcept_exception_ptr_functor()
 {
     auto sndr =
-        static_coro::make_sender<throw_before_await_work, int_signatures>();
+        static_coro::make_sender<noexcept_fail_work, int_signatures>();
     auto op = stdexec::connect(std::move(sndr), value_only_receiver{});
     stdexec::start(op);
 }
 
-TEST(StaticCoroDeathTest, ThrowingResumeWithoutErrorSupportTerminates)
+void start_noexcept_exception_ptr_lambda()
 {
-    EXPECT_DEATH(start_throwing_sender_without_error_support(), "");
+    auto sndr = static_coro::make_sender_with_context<
+        std::tuple<>,
+        int_signatures>(
+        [](auto &ctx) constexpr noexcept
+        {
+            STATIC_CORO_BEGIN(ctx)
+            STATIC_CORO_AWAIT(stdexec::just_error(
+                std::make_exception_ptr(std::runtime_error("noexcept lambda"))));
+            STATIC_CORO_RETURN_VALUE(0)
+            STATIC_CORO_END
+        });
+    auto op = stdexec::connect(std::move(sndr), value_only_receiver{});
+    stdexec::start(op);
+}
+
+TEST(StaticCoroDeathTest, NoexceptResumeAwaitedExceptionPtrTerminates)
+{
+    EXPECT_DEATH(start_noexcept_exception_ptr_functor(), "");
+}
+
+TEST(StaticCoroDeathTest, NoexceptContextLambdaAwaitedExceptionPtrTerminates)
+{
+    EXPECT_DEATH(start_noexcept_exception_ptr_lambda(), "");
 }
 #endif
 

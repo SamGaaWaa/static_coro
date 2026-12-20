@@ -103,6 +103,10 @@
  * list every value, error, and stopped completion that the coroutine can
  * produce, including those propagated from awaited senders.
  *
+ * When @c resume is not @c noexcept, the signatures must also include
+ * @c stdexec::set_error_t(std::exception_ptr). When @c resume is @c noexcept,
+ * @c set_error_t(std::exception_ptr) is not required.
+ *
  * Error and stop signals are forwarded with their original types. For example:
  *
  * @code
@@ -118,16 +122,20 @@
  *
  * @par Exceptions
  *
- * @c resume does not need to be @c noexcept. If it throws, static_coro catches
- * the exception and forwards it to the receiver with @c stdexec::set_error
- * using @c std::current_exception(). When @c resume can throw, include
- * @c stdexec::set_error_t(std::exception_ptr) in the sender's completion
- * signatures.
+ * Exception handling is determined by the @c noexcept specification of
+ * @c resume:
  *
- * If the receiver does not support @c set_error with
- * @c std::exception_ptr (for example a receiver whose sender only declares
- * value and stopped completions), the exception cannot be delivered and
- * @c std::terminate() is called.
+ * @li If @c resume is declared @c noexcept, the receiver is not required to
+ * accept @c set_error(std::exception_ptr). No implicit @c exception_ptr
+ * completion is generated. If an awaited sender completes with
+ * @c std::exception_ptr, @c std::terminate() is called instead of propagating
+ * that error. Non-exception error types are still forwarded normally.
+ * @li If @c resume is not declared @c noexcept, the receiver must accept
+ * @c set_error(std::exception_ptr); otherwise compilation fails. Exceptions
+ * thrown by @c resume are caught and forwarded using
+ * @c stdexec::set_error with @c std::current_exception(). Add
+ * @c stdexec::set_error_t(std::exception_ptr) to the sender's completion
+ * signatures.
  *
  * @code
  * struct maybe_throw {
@@ -179,8 +187,8 @@
  * The lambda must be stateless (default-initializable); the context type must
  * be default-initializable for probing and constructible from the extra
  * arguments. The context itself does not need to be movable or copyable.
- * The lambda may also throw; the same exception propagation rules as above
- * apply.
+ * @c context_wrapper::resume is conditionally @c noexcept based on the lambda
+ * invocation; the same @c noexcept rules described in @par Exceptions apply.
  *
  * @par Thread safety
  *
@@ -305,7 +313,13 @@ struct resume_receiver {
 
   template <class E>
   constexpr void set_error(E&& e) noexcept {
-    self->__error(std::forward<E>(e));
+    if constexpr (std::same_as<std::decay_t<E>, std::exception_ptr>) {
+        if constexpr (Op::__resume_throws())
+            self->__error(std::forward<E>(e));
+        else
+            std::terminate();
+    } else
+        self->__error(std::forward<E>(e));
   }
 
   constexpr auto get_env() const noexcept {
@@ -482,7 +496,7 @@ struct operation_state_base {
   constexpr void __set_state(std::uint32_t s) noexcept { _value = s; }
 
   template <stdexec::sender S>
-  void __spawn(S&& sndr) noexcept {
+  void __spawn(S&& sndr) {
     using op_t =
         stdexec::connect_result_t<std::decay_t<S>, resume_receiver<Derived>>;
 
@@ -492,24 +506,10 @@ struct operation_state_base {
       ~guard() { self->_spawning = 0; }
     } g{this};
 
-    op_t* op = nullptr;
     std::uint8_t* storage = static_cast<Derived*>(this)->__get_storage();
-    if constexpr (std::is_nothrow_invocable_v<stdexec::connect_t, S,
-                                              resume_receiver<Derived>>)
-      op = new (storage) op_t(stdexec::connect(
+    auto* op = new (storage) op_t(stdexec::connect(
           std::forward<S>(sndr),
           resume_receiver<Derived>{static_cast<Derived*>(this)}));
-    else {
-      STDEXEC_TRY {
-        op = new (storage) op_t(stdexec::connect(
-            std::forward<S>(sndr),
-            resume_receiver<Derived>{static_cast<Derived*>(this)}));
-      }
-      STDEXEC_CATCH_ALL {
-        __error(std::current_exception());
-        return;
-      }
-    }
     stdexec::start(*op);
   }
 
@@ -563,7 +563,9 @@ struct context_wrapper {
   context_wrapper& operator=(const context_wrapper&) = delete;
   context_wrapper& operator=(context_wrapper&&) = delete;
 
-  static constexpr void resume(auto& self) { F{}(self); }
+  template <class Self>
+  static constexpr void resume(Self& self) noexcept(std::is_nothrow_invocable_v<F, Self&>)
+   { F{}(self); }
 
   constexpr auto& context() noexcept { return _ctx; }
 
@@ -584,7 +586,7 @@ struct context_wrapper {
 template <class Functor, class R, detail::storage K>
 struct operation : Functor,
                    detail::operation_state_base<operation<Functor, R, K>>,
-                   detail::buf_holder<K, Functor, R>,
+                    detail::buf_holder<K, Functor, R>,
                    detail::probe_support<K == detail::storage::none> {
   constexpr operation() = default;
 
@@ -614,22 +616,20 @@ struct operation : Functor,
     }
   }
 
+  static constexpr bool __resume_throws() {
+    return !noexcept(Functor::resume(std::declval<operation&>()));
+  }
+
   constexpr void __resume() noexcept {
-    if constexpr (noexcept(Functor::resume(*static_cast<operation*>(this)))) {
+    if constexpr (!__resume_throws()) {
       Functor::resume(*static_cast<operation*>(this));
     } else {
       STDEXEC_TRY {
         Functor::resume(*static_cast<operation*>(this));
       }
       STDEXEC_CATCH_ALL {
-        if constexpr (requires {
-                        stdexec::set_error(std::move(__get_receiver()),
-                                           std::current_exception());
-                      })
           stdexec::set_error(std::move(__get_receiver()),
                              std::current_exception());
-        else
-          std::terminate();
       }
     }
   }
@@ -857,11 +857,11 @@ struct my_op {
 
   my_op(int x) : max(x) {}
 
-  static constexpr void resume(auto& ctx) {
+  static constexpr void resume(auto& ctx) noexcept {
     STATIC_CORO_BEGIN(ctx)
     for (; ctx.i < ctx.max; ++ctx.i) {
       STATIC_CORO_AWAIT(stdexec::just(ctx.i + 1) |
-                           stdexec::then([&](int x) { ctx.sum += x; }));
+                           stdexec::then([&](int x) noexcept { ctx.sum += x; }));
     }
     STATIC_CORO_RETURN_VALUE(ctx.sum);
     STATIC_CORO_END

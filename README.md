@@ -13,7 +13,7 @@ C++20 static coroutine without heap allocation.
 `static_coro` is header-only. Include `static_coro.hpp` and link against
 `static_coro::static_coro`.
 
-Define a functor with a `static constexpr void resume(auto& ctx)` member; the
+Define a functor with a `static constexpr auto resume(auto& ctx)` member; the
 library generates the sender and operation state. The function may be
 `noexcept`, or it may throw (see [Exceptions](#exceptions)).
 
@@ -31,7 +31,7 @@ struct sum_work
     int i = 0;
     std::uint64_t sum = 0;
 
-    static constexpr void resume(auto &ctx) noexcept
+    static constexpr auto resume(auto &ctx) noexcept
     {
         STATIC_CORO_BEGIN(ctx)
         for (; ctx.i < 10; ++ctx.i)
@@ -70,8 +70,27 @@ from awaited senders. Errors keep their original types, so both error codes and
 
 ### Context lambdas
 
-For a stateless lambda that takes the operation state as a normal parameter,
-use `make_sender_with_context<Context, CompletionSignatures>(lambda, ctx_args...)`.
+For a stateless lambda that takes the operation state as a normal parameter
+and does not need extra context, pass only the completion signatures:
+
+```cpp
+auto sndr = static_coro::make_sender_with_context<sigs>(
+    [](auto &ctx) noexcept {
+        STATIC_CORO_BEGIN(ctx,
+            STATIC_CORO_DEF_VAR(ctx, int, i, 0)
+            STATIC_CORO_DEF_VAR(ctx, std::uint64_t, sum, 0))
+        for (; ctx.i < 10; ++ctx.i) {
+            STATIC_CORO_AWAIT(stdexec::just(ctx.i + 1) |
+                              stdexec::then([&](int v) noexcept {
+                                  ctx.sum += static_cast<std::uint64_t>(v);
+                              }));
+        }
+        STATIC_CORO_RETURN_VALUE(ctx.sum)
+        STATIC_CORO_END
+    });
+```
+
+To provide a context, pass the context type before the completion signatures.
 The context holds the coroutine state and is constructed in place from
 `ctx_args`:
 
@@ -93,8 +112,56 @@ auto sndr = static_coro::make_sender_with_context<
     0, 10, 0);
 ```
 
-The lambda must be stateless/default-initializable; the context must be
-default-initializable for probing and constructible from the extra arguments.
+The lambda must be stateless/default-initializable; when a context is used it
+must be default-initializable for probing and constructible from the extra
+arguments.
+
+### Local variables
+
+Ordinary automatic locals cannot survive an await. To keep a local across
+awaits, declare it with `STATIC_CORO_DEF_VAR` in the extra arguments of
+`STATIC_CORO_BEGIN`. The library fuses the local holders into the operation
+state context before probing, so the locals are stored inline in the operation
+state and accessed through `ctx`:
+
+```cpp
+struct locals_work
+{
+    int max = 0;
+
+    constexpr locals_work() = default;
+    constexpr explicit locals_work(int m) : max(m) {}
+
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx,
+            STATIC_CORO_DEF_VAR(ctx, int, i, ctx.max / 2)
+            STATIC_CORO_DEF_VAR(ctx, std::uint64_t, sum, 0))
+        for (; ctx.i < ctx.max; ++ctx.i)
+        {
+            STATIC_CORO_AWAIT(stdexec::just(ctx.i) |
+                              stdexec::then([&ctx](int v) noexcept {
+                                  ctx.sum += static_cast<std::uint64_t>(v);
+                              }));
+        }
+        STATIC_CORO_RETURN_VALUE(ctx.sum)
+        STATIC_CORO_END
+    }
+};
+```
+
+`STATIC_CORO_DEF_VAR(ctx, type, name, init...)` direct-initializes `type`
+from the trailing constructor arguments. Do not put commas between adjacent
+declarations. Locals are initialized in declaration order and may reference
+the functor/context state and earlier locals through `ctx`; they are destroyed
+in reverse order when the operation state is destroyed. Wrap `type` in
+parentheses if it contains a comma; for example,
+`STATIC_CORO_DEF_VAR(ctx, (std::pair<int, int>), p, 1, 2)`.
+
+Locals are initialized when the operation state is constructed, before
+`start`. Because the compile-time probe also constructs the operation state
+with a default-constructed functor/context, local initializers and destructors
+must be usable in constant expressions.
 
 Requirements:
 
@@ -102,18 +169,20 @@ Requirements:
 - The functor must be default-constructible (only for compile-time probing) and
   constructible from the arguments passed to `make_sender`; it may delete copy
   and move constructors
-- The functor must provide `static constexpr void resume(auto &ctx)`;
+- The functor must provide `static constexpr auto resume(auto &ctx)`; the
+  deduced return type is used to discover hoisted local variable storage.
   `noexcept` is optional but changes the exception contract (see
   [Exceptions](#exceptions))
-- For `make_sender_with_context`, the lambda must be stateless and the context
-  must be default-initializable
-- The functor/context state must be usable in a constant expression because it
-  is probed at compile time
+- For `make_sender_with_context`, the lambda must be stateless; when a context
+  is supplied it must be default-initializable
+- The functor/context state, and initialization/destruction of hoisted locals,
+  must be usable in a constant expression because they are probed at compile
+  time
 - `resume` must be `constexpr`, and may either be `noexcept` or throw
 - Awaited error types must fit in `STATIC_CORO_MAX_ERROR_SIZE` (32 bytes by
   default) and satisfy the alignment limit
-- State that must survive an await belongs in the functor/context, not in
-  locals
+- Ordinary locals cannot survive an await; use `STATIC_CORO_DEF_VAR` (see
+  [Local variables](#local-variables)) or store state in the functor/context
 - Pass the operation-state argument to `STATIC_CORO_BEGIN`, for example
   `STATIC_CORO_BEGIN(ctx)`
 
@@ -138,7 +207,7 @@ Exception handling is determined by whether `resume` is declared `noexcept`:
 struct maybe_throw {
     bool fail = false;
 
-    static constexpr void resume(auto &ctx) {
+    static constexpr auto resume(auto &ctx) {
         STATIC_CORO_BEGIN(ctx)
         if (ctx.fail)
             throw std::runtime_error("boom");
@@ -154,10 +223,10 @@ using sigs = static_coro::completion_signatures<
 auto sndr = static_coro::make_sender<maybe_throw, sigs>();
 ```
 
-For lambdas passed to `make_sender_with_context`, `context_wrapper::resume` is
-conditionally `noexcept` based on the lambda invocation, so the same rules
-apply: a `noexcept` lambda does not require `exception_ptr` receiver support,
-while a non-`noexcept` lambda does.
+For lambdas passed to `make_sender_with_context`, `context_wrapper::resume`
+and `stateless_context_wrapper::resume` are conditionally `noexcept` based on
+the lambda invocation, so the same rules apply: a `noexcept` lambda does not
+require `exception_ptr` receiver support, while a non-`noexcept` lambda does.
 
 ## Thread safety
 
@@ -212,8 +281,8 @@ be found. It covers:
 - synchronous and asynchronous resumption, mixed sync/async execution, and
   stop-token forwarding
 - immovable functors constructed in place from `make_sender` arguments
-- stateless/context lambdas via `make_sender_with_context`, including immovable
-  context objects
+- stateless/contextless lambdas and context lambdas via
+  `make_sender_with_context`, including immovable context objects
 - composition with sender adaptors (`then`, `when_all`) and nested coroutines
 - no-await coroutines and multiple await sender types
 - exceptions thrown from `resume` (before and after an await, and from context

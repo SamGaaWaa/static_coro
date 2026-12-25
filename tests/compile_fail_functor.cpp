@@ -2,7 +2,7 @@
 
 struct non_noexcept_work
 {
-    static constexpr void resume(auto &ctx)
+    static constexpr auto resume(auto &ctx)
     {
         STATIC_CORO_BEGIN(ctx)
         STATIC_CORO_RETURN_VALUE(1)

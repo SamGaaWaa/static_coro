@@ -11,7 +11,7 @@ struct sum_work
     int i = 0;
     std::uint64_t sum = 0;
 
-    static constexpr void resume(auto &ctx) noexcept
+    static constexpr auto resume(auto &ctx) noexcept
     {
         STATIC_CORO_BEGIN(ctx)
         for (; ctx.i < 10; ++ctx.i)

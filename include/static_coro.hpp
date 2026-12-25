@@ -42,7 +42,7 @@
  * templates.
  *
  * With @c static_coro the user only writes a functor with a
- * @c static constexpr void resume(auto& ctx) member (or a stateless lambda
+ * @c static constexpr auto resume(auto& ctx) member (or a stateless lambda
  * with a context) and the library turns it into a stdexec sender; no sender or
  * operation-state boilerplate is needed.
  *
@@ -51,7 +51,7 @@
  *   int i = 0;
  *   std::uint64_t sum = 0;
  *
- *   static constexpr void resume(auto& ctx) noexcept {
+ *   static constexpr auto resume(auto& ctx) noexcept {
  *     STATIC_CORO_BEGIN(ctx)
  *     for (; ctx.i < 10; ++ctx.i) {
  *       STATIC_CORO_AWAIT(stdexec::just(ctx.i) |
@@ -80,18 +80,21 @@
  * @li The functor is constructed in place from the arguments passed to
  * @c make_sender. It does not need to be movable or copyable. A default
  * constructor must still be available for probing.
- * @li The functor's state must be usable in a constant expression (for
+ * @li The functor's state, and the initialization and destruction of any
+ * hoisted local variables, must be usable in a constant expression (for
  * example integers, pointers, or other literal types). This follows from the
  * compile-time probe.
  * @li The functor must provide
- * @c static constexpr void resume(auto& ctx). It may be @c noexcept, or it
+ * @c static constexpr auto resume(auto& ctx). The deduced return type is used
+ * to discover hoisted local variable storage. It may be @c noexcept, or it
  * may throw; see @par Exceptions.
  * @li Pass the operation-state argument to @c STATIC_CORO_BEGIN, for
  * example @c STATIC_CORO_BEGIN(ctx).
  * @li Awaited error types must fit in @c STATIC_CORO_MAX_ERROR_SIZE (32 bytes
  * by default) and be aligned no more than @c alignof(std::max_align_t).
- * @li The coroutine body may not rely on local variables surviving an await.
- * Keep cross-suspension state in the functor.
+ * @li Ordinary automatic local variables may not survive an await. Use
+ * @c STATIC_CORO_DEF_VAR to hoist local variables into the operation state;
+ * see @par Local variables.
  * @li Place @c STATIC_CORO_BEGIN at the start of the body, and put each
  * @c STATIC_CORO_AWAIT and @c STATIC_CORO_END on its own line. The line
  * offset is used as the resume state.
@@ -141,7 +144,7 @@
  * struct maybe_throw {
  *   bool fail = false;
  *
- *   static constexpr void resume(auto& ctx) {
+ *   static constexpr auto resume(auto& ctx) {
  *     STATIC_CORO_BEGIN(ctx)
  *     if (ctx.fail)
  *       throw std::runtime_error("boom");
@@ -159,14 +162,26 @@
  *
  * @par Context lambdas
  *
- * A stateless lambda can take the coroutine state through an explicit context
- * object using @c make_sender_with_context. The context is constructed in
- * place from the arguments following the lambda:
+ * A stateless lambda can be used without a context by passing only the
+ * completion signatures to @c make_sender_with_context:
  *
  * @code
  * using sigs = static_coro::completion_signatures<
  *     stdexec::set_value_t(std::uint64_t)>;
  *
+ * auto sndr = static_coro::make_sender_with_context<sigs>(
+ *     [](auto& ctx) constexpr noexcept {
+ *       STATIC_CORO_BEGIN(ctx)
+ *       STATIC_CORO_RETURN_VALUE(std::uint64_t{42})
+ *       STATIC_CORO_END
+ *     });
+ * @endcode
+ *
+ * To provide a context, pass the context type before the completion
+ * signatures. The context is constructed in place from the arguments
+ * following the lambda:
+ *
+ * @code
  * auto sndr = static_coro::make_sender_with_context<
  *     std::tuple<int, int, std::uint64_t>, sigs>(
  *     [](auto& ctx) constexpr noexcept {
@@ -187,8 +202,52 @@
  * The lambda must be stateless (default-initializable); the context type must
  * be default-initializable for probing and constructible from the extra
  * arguments. The context itself does not need to be movable or copyable.
- * @c context_wrapper::resume is conditionally @c noexcept based on the lambda
- * invocation; the same @c noexcept rules described in @par Exceptions apply.
+ * @c context_wrapper::resume and @c stateless_context_wrapper::resume are
+ * conditionally @c noexcept based on the lambda invocation; the same
+ * @c noexcept rules described in @par Exceptions apply.
+ *
+ * @par Local variables
+ *
+ * Automatic locals cannot survive an await. To keep a local variable across
+ * awaits, declare it with @c STATIC_CORO_DEF_VAR in the extra arguments passed
+ * to @c STATIC_CORO_BEGIN. The library discovers all declared locals by
+ * fusing holder types into the operation-state context before probing, so
+ * they are stored inline in the operation state and accessed as
+ * @c ctx.name:
+ *
+ * @code
+ * struct locals_work {
+ *   int max = 100;
+ *
+ *   constexpr locals_work() = default;
+ *   constexpr explicit locals_work(int m) : max(m) {}
+ *
+ *   static constexpr auto resume(auto& ctx) noexcept {
+ *     STATIC_CORO_BEGIN(ctx,
+ *         STATIC_CORO_DEF_VAR(ctx, int, i, ctx.max / 2)
+ *         STATIC_CORO_DEF_VAR(ctx, std::uint64_t, sum, 0))
+ *     for (; ctx.i < ctx.max; ++ctx.i) {
+ *       STATIC_CORO_AWAIT(stdexec::just(ctx.i) |
+ *                             stdexec::then([&ctx](int v) noexcept {
+ *                               ctx.sum += static_cast<std::uint64_t>(v);
+ *                             }));
+ *     }
+ *     STATIC_CORO_RETURN_VALUE(ctx.sum)
+ *     STATIC_CORO_END
+ *   }
+ * };
+ * @endcode
+ *
+ * @c STATIC_CORO_DEF_VAR(ctx, type, name, init...) initializes a local by
+ * direct-initializing @c type with the trailing constructor arguments. Do not
+ * put commas between adjacent declarations. Each local is initialized in
+ * declaration order, may reference the functor/context state and previously
+ * declared locals through @c ctx, and is destroyed in reverse order when the
+ * operation state is destroyed. Locals are initialized when the operation
+ * state is constructed (before @c start), and their initializers and
+ * destructors must be usable in the compile-time probe's constant expression.
+ * Wrap @c type in parentheses if it contains a comma, for example
+ * @c STATIC_CORO_DEF_VAR(ctx,\ (std::pair<int,\ int>),\ p,\ 1,\ 2).
  *
  * @par Thread safety
  *
@@ -564,8 +623,10 @@ struct context_wrapper {
   context_wrapper& operator=(context_wrapper&&) = delete;
 
   template <class Self>
-  static constexpr void resume(Self& self) noexcept(std::is_nothrow_invocable_v<F, Self&>)
-   { F{}(self); }
+  static constexpr decltype(auto) resume(Self& self)
+      noexcept(std::is_nothrow_invocable_v<F, Self&>) {
+    return F{}(self);
+  }
 
   constexpr auto& context() noexcept { return _ctx; }
 
@@ -573,6 +634,102 @@ struct context_wrapper {
 
  private:
   Context _ctx;
+};
+
+template <class F>
+  requires std::default_initializable<F>
+struct stateless_context_wrapper {
+  constexpr stateless_context_wrapper() = default;
+
+  stateless_context_wrapper(const stateless_context_wrapper&) = delete;
+  stateless_context_wrapper(stateless_context_wrapper&&) = delete;
+  stateless_context_wrapper& operator=(const stateless_context_wrapper&) =
+      delete;
+  stateless_context_wrapper& operator=(stateless_context_wrapper&&) = delete;
+
+  template <class Self>
+  static constexpr decltype(auto) resume(Self& self)
+      noexcept(std::is_nothrow_invocable_v<F, Self&>) {
+    return F{}(self);
+  }
+};
+
+struct finish_var_def {
+  constexpr finish_var_def() noexcept = default;
+
+  template <class T>
+  constexpr finish_var_def(T&&) noexcept {}
+
+  static constexpr bool is_finish_var_def() noexcept { return true; }
+};
+
+template <class Base, class D>
+struct fuse_context {
+  struct __var : Base, D {
+    template <class... Args>
+    constexpr __var(Args&&... args)
+        : Base(std::forward<Args>(args)...),
+          D(static_cast<Base&>(*this)) {}
+  };
+  using type = __var;
+};
+
+template <class Functor, class Ctx>
+struct get_fuse_context {
+  constexpr auto operator()() const {
+    if constexpr (requires { Ctx::is_finish_var_def(); }) {
+      return static_cast<Ctx*>(nullptr);
+    } else {
+      using local_var_t =
+          std::decay_t<decltype(*Functor::resume(std::declval<Ctx&>()))>;
+      using fused_t = typename fuse_context<Ctx, local_var_t>::type;
+      return get_fuse_context<Functor, fused_t>{}();
+    }
+  }
+};
+
+template <class Functor, class Ctx>
+using get_fuse_context_t =
+    std::decay_t<decltype(*get_fuse_context<Functor, Ctx>{}())>;
+
+template <class Functor, class R, storage K>
+struct operation_core
+    : Functor,
+      buf_holder<K, Functor, R>,
+      probe_support<K == storage::none>,
+      operation_state_base<operation<Functor, R, K>> {
+  constexpr operation_core() = default;
+
+  template <class RR, class... Args>
+    requires stdexec::receiver<std::decay_t<RR>> &&
+             std::constructible_from<Functor, Args...>
+  operation_core(RR&& rr, Args&&... args)
+      : Functor(std::forward<Args>(args)...),
+        _r(std::in_place, std::forward<RR>(rr)) {
+    if constexpr (K == storage::heap) {
+      this->__init_storage_size();
+    }
+  }
+
+  constexpr ~operation_core() {
+    if constexpr (K == storage::heap) {
+      if (_r)
+        this->__deallocate(*_r);
+    }
+  }
+
+  constexpr bool __prepare_storage() noexcept {
+    if constexpr (K == storage::heap) {
+      return this->__allocate(*_r);
+    } else {
+      return true;
+    }
+  }
+
+  constexpr auto& __get_receiver() noexcept { return *_r; }
+
+ private:
+  std::optional<R> _r;
 };
 
 }  // namespace detail
@@ -584,37 +741,19 @@ struct context_wrapper {
  * @c Functor::resume refers to this derived type.
  */
 template <class Functor, class R, detail::storage K>
-struct operation : Functor,
-                   detail::buf_holder<K, Functor, R>,
-                   detail::probe_support<K == detail::storage::none>,
-                   detail::operation_state_base<operation<Functor, R, K>> {
+struct operation
+    : detail::get_fuse_context_t<
+          Functor, detail::operation_core<Functor, R, K>> {
+  using base_t = detail::get_fuse_context_t<
+      Functor, detail::operation_core<Functor, R, K>>;
+
   constexpr operation() = default;
 
   template <class RR, class... Args>
     requires stdexec::receiver<std::decay_t<RR>> &&
              std::constructible_from<Functor, Args...>
   operation(RR&& rr, Args&&... args)
-      : Functor(std::forward<Args>(args)...),
-        _r(std::in_place, std::forward<RR>(rr)) {
-    if constexpr (K == detail::storage::heap) {
-      this->__init_storage_size();
-    }
-  }
-
-  constexpr ~operation() {
-    if constexpr (K == detail::storage::heap) {
-      if (_r)
-        this->__deallocate(*_r);
-    }
-  }
-
-  constexpr bool __prepare_storage() noexcept {
-    if constexpr (K == detail::storage::heap) {
-      return this->__allocate(*_r);
-    } else {
-      return true;
-    }
-  }
+      : base_t(std::forward<RR>(rr), std::forward<Args>(args)...) {}
 
   static constexpr bool __resume_throws() {
     return !noexcept(Functor::resume(std::declval<operation&>()));
@@ -628,13 +767,11 @@ struct operation : Functor,
         Functor::resume(*static_cast<operation*>(this));
       }
       STDEXEC_CATCH_ALL {
-          stdexec::set_error(std::move(__get_receiver()),
+          stdexec::set_error(std::move(this->__get_receiver()),
                              std::current_exception());
       }
     }
   }
-
-  constexpr auto& __get_receiver() noexcept { return *_r; }
 
   static constexpr std::pair<std::size_t, std::size_t> __probe_storage_size() {
     using probe_op = operation<Functor, R, detail::storage::none>;
@@ -648,8 +785,6 @@ struct operation : Functor,
     std::size_t size = 1;
     std::size_t align = 1;
     int lines = static_cast<int>(info.line);
-    // Offset 0 is the body's entry case; probing it would execute user
-    // code. Only offsets after the beginning can hold await cases.
     for (int line = 1; line <= lines; ++line) {
       probe.__set_probe_info(&info);
       probe.__set_state(static_cast<std::uint32_t>(line));
@@ -662,9 +797,6 @@ struct operation : Functor,
     probe.__set_state(0);
     return {size, align};
   }
-
- private:
-  std::optional<R> _r;
 };
 
 /**
@@ -716,6 +848,27 @@ constexpr auto make_sender(Args&&... args) {
 }
 
 /**
+ * @brief Creates a sender from a stateless lambda that needs no context.
+ *
+ * The lambda receives the operation state as its parameter and can use
+ * @c STATIC_CORO_BEGIN and @c STATIC_CORO_DEF_VAR directly. It must be
+ * stateless/default-initializable.
+ */
+template <class CompletionSignatures, class Functor>
+constexpr auto make_sender_with_context(Functor&& f) {
+  static_assert(std::is_class_v<std::decay_t<Functor>>,
+                "make_sender_with_context requires a lambda or function "
+                "object type");
+  static_assert(std::default_initializable<std::decay_t<Functor>>,
+                "make_sender_with_context requires a stateless/default-"
+                "initializable lambda");
+  (void)f;
+  return make_sender<
+      detail::stateless_context_wrapper<std::decay_t<Functor>>,
+      CompletionSignatures>();
+}
+
+/**
  * @brief Creates a sender from a stateless lambda and an in-place context.
  *
  * The lambda receives the operation state as its parameter and accesses the
@@ -744,16 +897,50 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
 
 }  // namespace static_coro
 
-#define STATIC_CORO_BEGIN(__Self_)                                          \
-  {                                                                            \
-    constexpr int __coro_start_line__ = __LINE__;                              \
-    auto& __self = (__Self_);                                                  \
-    using __self_t = std::decay_t<decltype(__self)>;                           \
+#define STATIC_CORO_DETAIL_CHECK_N(x, n, ...) n
+#define STATIC_CORO_DETAIL_CHECK(...) STATIC_CORO_DETAIL_CHECK_N(__VA_ARGS__, 0, )
+#define STATIC_CORO_DETAIL_PROBE(x) x, 1,
+#define STATIC_CORO_DETAIL_IS_PAREN_PROBE(...) STATIC_CORO_DETAIL_PROBE(~)
+#define STATIC_CORO_DETAIL_IS_PAREN(x) \
+  STATIC_CORO_DETAIL_CHECK(STATIC_CORO_DETAIL_IS_PAREN_PROBE x)
+#define STATIC_CORO_DETAIL_UNPAREN_I(...) __VA_ARGS__
+#define STATIC_CORO_DETAIL_UNPAREN_1(x) STATIC_CORO_DETAIL_UNPAREN_I x
+#define STATIC_CORO_DETAIL_UNPAREN_0(x) x
+#define STATIC_CORO_DETAIL_UNPAREN_SELECT_I(is_paren, x) \
+  STATIC_CORO_DETAIL_UNPAREN_##is_paren(x)
+#define STATIC_CORO_DETAIL_UNPAREN_SELECT(is_paren, x) \
+  STATIC_CORO_DETAIL_UNPAREN_SELECT_I(is_paren, x)
+#define STATIC_CORO_UNPAREN(x) \
+  STATIC_CORO_DETAIL_UNPAREN_SELECT(STATIC_CORO_DETAIL_IS_PAREN(x), x)
+
+#define STATIC_CORO_DEF_VAR(CTX, TYPE, NAME, ...)                          \
+  if constexpr (!requires { CTX.NAME; }) {                                 \
+    using __ctx_t = std::decay_t<decltype(CTX)>;                           \
+    struct __coro_local_var {                                              \
+      constexpr __coro_local_var(__ctx_t& CTX) : NAME(__VA_ARGS__) {}      \
+      __coro_local_var(const __coro_local_var&) = delete;                  \
+      __coro_local_var(__coro_local_var&&) = delete;                       \
+      __coro_local_var& operator=(const __coro_local_var&) = delete;       \
+      __coro_local_var& operator=(__coro_local_var&&) = delete;            \
+      STATIC_CORO_UNPAREN(TYPE) NAME;                                      \
+    };                                                                     \
+    return static_cast<__coro_local_var*>(nullptr);                        \
+  } else
+
+#define STATIC_CORO_BEGIN(__Self_, ...)                                    \
+  __VA_ARGS__                                                              \
+  if constexpr (!requires { __Self_.is_finish_var_def(); }) {              \
+    return static_cast<::static_coro::detail::finish_var_def*>(nullptr);   \
+  } else {                                                                 \
+    constexpr int __coro_start_line__ = __LINE__;                          \
+    auto& __self = (__Self_);                                              \
+    using __self_t = std::decay_t<decltype(__self)>;                       \
     ::static_coro::detail::finish_guard<!__self_t::__probe_op_state_size()> \
-        __coro_guard__;                                                        \
-    switch (__self.__state())                                                  \
+        __coro_guard__;                                                    \
+    switch (__self.__state())                                              \
     case 0: {
-#define STATIC_CORO_END                                             \
+
+#define STATIC_CORO_END                                                \
   }                                                                    \
   if constexpr (__self_t::__probe_op_state_size()) {                   \
     __self.__op_storage_info()->line = __LINE__ - __coro_start_line__; \
@@ -857,7 +1044,7 @@ struct my_op {
 
   my_op(int x) : max(x) {}
 
-  static constexpr void resume(auto& ctx) noexcept {
+  static constexpr auto resume(auto& ctx) noexcept {
     STATIC_CORO_BEGIN(ctx)
     for (; ctx.i < ctx.max; ++ctx.i) {
       STATIC_CORO_AWAIT(stdexec::just(ctx.i + 1) |
@@ -875,9 +1062,9 @@ struct my_receiver {
 
   void set_stopped() noexcept {}
 
-  //   void set_error(auto e) noexcept {
-  //     std::printf("unhandled exception\n");
-  //   }
+  void set_error(auto e) noexcept {
+    std::printf("unhandled exception\n");
+  }
 };
 
 void test() {
@@ -885,22 +1072,21 @@ void test() {
       stdexec::completion_signatures<stdexec::set_value_t(unsigned long)>;
   auto sndr = static_coro::make_sender<my_op, sig>(699);
 
-  //   auto sndr = static_coro::make_sender_with_context<
-  //       std::tuple<int, int, unsigned long>, sig>(
-  //       [](auto& ctx) constexpr {
-  //         auto& [i, max, sum] = ctx.context();
-  //         STATIC_CORO_BEGIN(ctx)
-  //         // return;
-  //         // throw std::runtime_error{"error frome resume"};
-  //         for (; i < max; ++i) {
-  //           STATIC_CORO_AWAIT(stdexec::just(i + 1) |
-  //                                stdexec::then([&](int x) noexcept { sum +=
-  //                                x; }));
-  //         }
-  //         STATIC_CORO_RETURN_VALUE(sum);
-  //         STATIC_CORO_END
-  //       },
-  //       0, 619, 0);
+    // auto sndr = static_coro::make_sender_with_context<sig>(
+    //     [](auto& ctx) noexcept {
+    //       STATIC_CORO_BEGIN(ctx,
+    //         STATIC_CORO_DEF_VAR(ctx, int, max, 100)
+    //         STATIC_CORO_DEF_VAR(ctx, int, i, 0)
+    //         STATIC_CORO_DEF_VAR(ctx, unsigned long, sum, 0)
+    //       )
+    //       for (; ctx.i < ctx.max; ++ctx.i) {
+    //         STATIC_CORO_AWAIT(stdexec::just(ctx.i + 1) |
+    //                              stdexec::then([&](int x) noexcept { ctx.sum +=
+    //                              x; }));
+    //       }
+    //       STATIC_CORO_RETURN_VALUE(ctx.sum);
+    //       STATIC_CORO_END
+    //     });
 
   // auto [sum] = stdexec::sync_wait(std::move(sndr)).value();
   // std::cout << sum << '\n';

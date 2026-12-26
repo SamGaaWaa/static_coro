@@ -159,9 +159,8 @@ parentheses if it contains a comma; for example,
 `STATIC_CORO_DEF_VAR(ctx, (std::pair<int, int>), p, 1, 2)`.
 
 Locals are initialized when the operation state is constructed, before
-`start`. Because the compile-time probe also constructs the operation state
-with a default-constructed functor/context, local initializers and destructors
-must be usable in constant expressions.
+`start`. During the compile-time probe the holder activates a placeholder union
+member instead, so local initializers are not evaluated at compile time.
 
 Requirements:
 
@@ -175,9 +174,9 @@ Requirements:
   [Exceptions](#exceptions))
 - For `make_sender_with_context`, the lambda must be stateless; when a context
   is supplied it must be default-initializable
-- The functor/context state, and initialization/destruction of hoisted locals,
-  must be usable in a constant expression because they are probed at compile
-  time
+- The functor/context state must be usable in a constant expression because it
+  is probed at compile time; hoisted local construction and destruction are
+  skipped during probing
 - `resume` must be `constexpr`, and may either be `noexcept` or throw
 - Awaited error types must fit in `STATIC_CORO_MAX_ERROR_SIZE` (32 bytes by
   default) and satisfy the alignment limit

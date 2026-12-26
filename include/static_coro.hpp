@@ -80,10 +80,11 @@
  * @li The functor is constructed in place from the arguments passed to
  * @c make_sender. It does not need to be movable or copyable. A default
  * constructor must still be available for probing.
- * @li The functor's state, and the initialization and destruction of any
- * hoisted local variables, must be usable in a constant expression (for
+ * @li The functor's state must be usable in a constant expression (for
  * example integers, pointers, or other literal types). This follows from the
- * compile-time probe.
+ * compile-time probe. Hoisted local variables are not constructed or
+ * destroyed during probing, so their initialization expressions are not
+ * evaluated at compile time.
  * @li The functor must provide
  * @c static constexpr auto resume(auto& ctx). The deduced return type is used
  * to discover hoisted local variable storage. It may be @c noexcept, or it
@@ -244,9 +245,9 @@
  * declaration order, may reference the functor/context state and previously
  * declared locals through @c ctx, and is destroyed in reverse order when the
  * operation state is destroyed. Locals are initialized when the operation
- * state is constructed (before @c start), and their initializers and
- * destructors must be usable in the compile-time probe's constant expression.
- * Wrap @c type in parentheses if it contains a comma, for example
+ * state is constructed (before @c start). During the compile-time probe a
+ * placeholder union member is activated instead, so local initialization is
+ * skipped. Wrap @c type in parentheses if it contains a comma, for example
  * @c STATIC_CORO_DEF_VAR(ctx,\ (std::pair<int,\ int>),\ p,\ 1,\ 2).
  *
  * @par Thread safety
@@ -917,12 +918,28 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
   if constexpr (!requires { CTX.NAME; }) {                                 \
     using __ctx_t = std::decay_t<decltype(CTX)>;                           \
     struct __coro_local_var {                                              \
-      constexpr __coro_local_var(__ctx_t& CTX) : NAME(__VA_ARGS__) {}      \
+      struct __probe_placeholder {                                         \
+        constexpr __probe_placeholder() = default;                         \
+      };                                                                   \
+      union {                                                              \
+        STATIC_CORO_UNPAREN(TYPE) NAME;                                    \
+        __probe_placeholder __placeholder;                                 \
+      };                                                                   \
+      constexpr __coro_local_var(__ctx_t& CTX) : __placeholder{} {         \
+        if constexpr (!__ctx_t::__probe_op_state_size()) {                 \
+          ::new (std::addressof(NAME))                                     \
+              STATIC_CORO_UNPAREN(TYPE)(__VA_ARGS__);                      \
+        }                                                                  \
+      }                                                                    \
+      constexpr ~__coro_local_var() {                                      \
+        if constexpr (!__ctx_t::__probe_op_state_size()) {                 \
+          std::destroy_at(std::addressof(NAME));                           \
+        }                                                                  \
+      }                                                                    \
       __coro_local_var(const __coro_local_var&) = delete;                  \
       __coro_local_var(__coro_local_var&&) = delete;                       \
       __coro_local_var& operator=(const __coro_local_var&) = delete;       \
       __coro_local_var& operator=(__coro_local_var&&) = delete;            \
-      STATIC_CORO_UNPAREN(TYPE) NAME;                                      \
     };                                                                     \
     return static_cast<__coro_local_var*>(nullptr);                        \
   } else

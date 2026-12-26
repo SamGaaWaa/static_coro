@@ -619,7 +619,7 @@ struct local_raii_t
     int *constructed;
     int *destroyed;
 
-    constexpr local_raii_t(int *c, int *d) : constructed(c), destroyed(d)
+    local_raii_t(int *c, int *d) : constructed(c), destroyed(d)
     {
         if (constructed)
             ++*constructed;
@@ -664,6 +664,40 @@ struct int_capture_receiver
     void set_value(int v) noexcept { *value = v; }
     auto get_env() const noexcept { return stdexec::env<>{}; }
 };
+
+int runtime_seed(int x) noexcept
+{
+    return x * 2 + 1;
+}
+
+struct non_constexpr_init_work
+{
+    int seed = 0;
+
+    constexpr non_constexpr_init_work() = default;
+    constexpr explicit non_constexpr_init_work(int s) : seed(s) {}
+
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx,
+            STATIC_CORO_DEF_VAR(ctx, int, value, runtime_seed(ctx.seed))
+            STATIC_CORO_DEF_VAR(ctx, std::uint64_t, sum, 0))
+        STATIC_CORO_AWAIT(stdexec::just());
+        STATIC_CORO_RETURN_VALUE(
+            ctx.sum + static_cast<std::uint64_t>(ctx.value))
+        STATIC_CORO_END
+    }
+};
+
+TEST(StaticCoro, LocalVariablesNonConstexprInitializer)
+{
+    auto [value] = stdexec::sync_wait(
+                       static_coro::make_sender<
+                           non_constexpr_init_work,
+                           value_signatures>(20))
+                       .value();
+    EXPECT_EQ(value, 41u);
+}
 
 TEST(StaticCoro, LocalVariablesLifetime)
 {

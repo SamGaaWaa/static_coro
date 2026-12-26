@@ -505,9 +505,9 @@ struct local_var_work
     static constexpr auto resume(auto &ctx) noexcept
     {
         STATIC_CORO_BEGIN(ctx,
-            STATIC_CORO_DEF_VAR(ctx, int, i, ctx.max / 2)
-            STATIC_CORO_DEF_VAR(ctx, int, j, ctx.i + 1)
-            STATIC_CORO_DEF_VAR(ctx, std::uint64_t, sum, 0))
+            (int, i, ctx.max / 2),
+            (int, j, ctx.i + 1),
+            (std::uint64_t, sum, 0))
         for (; ctx.i < ctx.max; ++ctx.i)
         {
             STATIC_CORO_AWAIT(stdexec::just(ctx.i + 1) |
@@ -537,8 +537,8 @@ TEST(StaticCoro, LocalVariablesInContextLambda)
         {
             auto &max = std::get<0>(ctx.context());
             STATIC_CORO_BEGIN(ctx,
-                STATIC_CORO_DEF_VAR(ctx, int, i, 0)
-                STATIC_CORO_DEF_VAR(ctx, std::uint64_t, sum, 0))
+                (int, i, 0),
+                (std::uint64_t, sum, 0))
             for (; ctx.i < max; ++ctx.i)
             {
                 STATIC_CORO_AWAIT(stdexec::just(ctx.i + 1) |
@@ -560,8 +560,8 @@ struct local_pair_work
     static constexpr auto resume(auto &ctx) noexcept
     {
         STATIC_CORO_BEGIN(ctx,
-            STATIC_CORO_DEF_VAR(ctx, (std::pair<int, int>), p, 3, 4)
-            STATIC_CORO_DEF_VAR(ctx, std::uint64_t, sum, 0))
+            ((std::pair<int, int>), p, 3, 4),
+            (std::uint64_t, sum, 0))
         STATIC_CORO_AWAIT(stdexec::just());
         STATIC_CORO_RETURN_VALUE(
             ctx.sum + static_cast<std::uint64_t>(ctx.p.first + ctx.p.second))
@@ -597,9 +597,9 @@ TEST(StaticCoro, ContextlessLambdaWithLocalVariables)
         [](auto &ctx) noexcept
         {
             STATIC_CORO_BEGIN(ctx,
-                STATIC_CORO_DEF_VAR(ctx, int, i, 0)
-                STATIC_CORO_DEF_VAR(ctx, int, max, 10)
-                STATIC_CORO_DEF_VAR(ctx, std::uint64_t, sum, 0))
+                (int, i, 0),
+                (int, max, 10),
+                (std::uint64_t, sum, 0))
             for (; ctx.i < ctx.max; ++ctx.i)
             {
                 STATIC_CORO_AWAIT(stdexec::just(ctx.i + 1) |
@@ -612,6 +612,26 @@ TEST(StaticCoro, ContextlessLambdaWithLocalVariables)
         });
     auto [value] = stdexec::sync_wait(std::move(sndr)).value();
     EXPECT_EQ(value, 55u);
+}
+
+struct single_local_work
+{
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx, (int, value, 42))
+        STATIC_CORO_AWAIT(stdexec::just());
+        STATIC_CORO_RETURN_VALUE(static_cast<std::uint64_t>(ctx.value))
+        STATIC_CORO_END
+    }
+};
+
+TEST(StaticCoro, SingleLocalVariable)
+{
+    auto [value] = stdexec::sync_wait(
+                       static_coro::make_sender<single_local_work,
+                                                value_signatures>())
+                       .value();
+    EXPECT_EQ(value, 42u);
 }
 
 struct local_raii_t
@@ -646,9 +666,8 @@ struct local_dtor_work
     static constexpr auto resume(auto &ctx) noexcept
     {
         STATIC_CORO_BEGIN(ctx,
-            STATIC_CORO_DEF_VAR(ctx, local_raii_t, guard,
-                                ctx.constructed, ctx.destroyed)
-            STATIC_CORO_DEF_VAR(ctx, int, value, 5))
+            (local_raii_t, guard, ctx.constructed, ctx.destroyed),
+            (int, value, 5))
         STATIC_CORO_AWAIT(stdexec::just());
         STATIC_CORO_RETURN_VALUE(ctx.value)
         STATIC_CORO_END
@@ -680,8 +699,8 @@ struct non_constexpr_init_work
     static constexpr auto resume(auto &ctx) noexcept
     {
         STATIC_CORO_BEGIN(ctx,
-            STATIC_CORO_DEF_VAR(ctx, int, value, runtime_seed(ctx.seed))
-            STATIC_CORO_DEF_VAR(ctx, std::uint64_t, sum, 0))
+            (int, value, runtime_seed(ctx.seed)),
+            (std::uint64_t, sum, 0))
         STATIC_CORO_AWAIT(stdexec::just());
         STATIC_CORO_RETURN_VALUE(
             ctx.sum + static_cast<std::uint64_t>(ctx.value))

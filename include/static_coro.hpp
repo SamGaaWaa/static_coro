@@ -93,9 +93,9 @@
  * example @c STATIC_CORO_BEGIN(ctx).
  * @li Awaited error types must fit in @c STATIC_CORO_MAX_ERROR_SIZE (32 bytes
  * by default) and be aligned no more than @c alignof(std::max_align_t).
- * @li Ordinary automatic local variables may not survive an await. Use
- * @c STATIC_CORO_DEF_VAR to hoist local variables into the operation state;
- * see @par Local variables.
+ * @li Ordinary automatic local variables may not survive an await. Add
+ * @c (type, name, init...) declarations to @c STATIC_CORO_BEGIN to hoist local
+ * variables into the operation state; see @par Local variables.
  * @li Place @c STATIC_CORO_BEGIN at the start of the body, and put each
  * @c STATIC_CORO_AWAIT and @c STATIC_CORO_END on its own line. The line
  * offset is used as the resume state.
@@ -217,8 +217,8 @@
  * @par Local variables
  *
  * Automatic locals cannot survive an await. To keep a local variable across
- * awaits, declare it with @c STATIC_CORO_DEF_VAR in the extra arguments passed
- * to @c STATIC_CORO_BEGIN. The library discovers all declared locals by
+ * awaits, add a @c (type, name, init...) declaration to the extra arguments
+ * passed to @c STATIC_CORO_BEGIN. The library discovers all declared locals by
  * fusing holder types into the operation-state context before probing, so
  * they are stored inline in the operation state and accessed as
  * @c ctx.name:
@@ -232,8 +232,8 @@
  *
  *   static constexpr auto resume(auto& ctx) noexcept {
  *     STATIC_CORO_BEGIN(ctx,
- *         STATIC_CORO_DEF_VAR(ctx, int, i, ctx.max / 2)
- *         STATIC_CORO_DEF_VAR(ctx, std::uint64_t, sum, 0))
+ *         (int, i, ctx.max / 2),
+ *         (std::uint64_t, sum, 0))
  *     for (; ctx.i < ctx.max; ++ctx.i) {
  *       STATIC_CORO_AWAIT(stdexec::just(ctx.i) |
  *                             stdexec::then([&ctx](int v) noexcept {
@@ -246,16 +246,16 @@
  * };
  * @endcode
  *
- * @c STATIC_CORO_DEF_VAR(ctx, type, name, init...) initializes a local by
- * direct-initializing @c type with the trailing constructor arguments. Do not
- * put commas between adjacent declarations. Each local is initialized in
- * declaration order, may reference the functor/context state and previously
- * declared locals through @c ctx, and is destroyed in reverse order when the
- * operation state is destroyed. Locals are initialized when the operation
- * state is constructed (before @c start). During the compile-time probe a
- * placeholder union member is activated instead, so local initialization is
- * skipped. Wrap @c type in parentheses if it contains a comma, for example
- * @c STATIC_CORO_DEF_VAR(ctx,\ (std::pair<int,\ int>),\ p,\ 1,\ 2).
+ * Declarations are comma-separated parenthesized tuples
+ * @c (type,\ name,\ init...), up to 16 locals per coroutine. Each local is
+ * direct-initialized from the trailing constructor arguments and initialized
+ * in declaration order; it may reference the functor/context state and
+ * previously declared locals through @c ctx, and is destroyed in reverse order
+ * when the operation state is destroyed. Locals are initialized when the
+ * operation state is constructed (before @c start). During the compile-time
+ * probe a placeholder union member is activated instead, so local
+ * initialization is skipped. Wrap @c type in extra parentheses if it contains
+ * a comma, for example @c ((std::pair<int,\ int>),\ p,\ 1,\ 2).
  *
  * @par Thread safety
  *
@@ -861,8 +861,8 @@ constexpr auto make_sender(Args&&... args) {
  * @brief Creates a sender from a stateless lambda that needs no context.
  *
  * The lambda receives the operation state as its parameter and can use
- * @c STATIC_CORO_BEGIN and @c STATIC_CORO_DEF_VAR directly. It must be
- * stateless/default-initializable.
+ * @c STATIC_CORO_BEGIN and its local variable declarations directly. It must
+ * be stateless/default-initializable.
  */
 template <class CompletionSignatures, class Functor>
 constexpr auto make_sender_with_context(Functor&& f) {
@@ -923,7 +923,14 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
 #define STATIC_CORO_UNPAREN(x) \
   STATIC_CORO_DETAIL_UNPAREN_SELECT(STATIC_CORO_DETAIL_IS_PAREN(x), x)
 
-#define STATIC_CORO_DEF_VAR(CTX, TYPE, NAME, ...)                          \
+#define STATIC_CORO_DETAIL_VAR_TYPE(decl) STATIC_CORO_DETAIL_VAR_TYPE_I decl
+#define STATIC_CORO_DETAIL_VAR_TYPE_I(type, name, ...) type
+#define STATIC_CORO_DETAIL_VAR_NAME(decl) STATIC_CORO_DETAIL_VAR_NAME_I decl
+#define STATIC_CORO_DETAIL_VAR_NAME_I(type, name, ...) name
+#define STATIC_CORO_DETAIL_VAR_INIT(decl) STATIC_CORO_DETAIL_VAR_INIT_I decl
+#define STATIC_CORO_DETAIL_VAR_INIT_I(type, name, ...) __VA_ARGS__
+
+#define STATIC_CORO_DETAIL_DEF_VAR(CTX, TYPE, NAME, ...)                   \
   if constexpr (!requires { CTX.NAME; }) {                                 \
     using __ctx_t = std::decay_t<decltype(CTX)>;                           \
     struct __coro_local_var {                                              \
@@ -953,8 +960,74 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
     return static_cast<__coro_local_var*>(nullptr);                        \
   } else
 
+#define STATIC_CORO_DETAIL_DEF_VAR_ITEM_1(CTX, decl)                       \
+  STATIC_CORO_DETAIL_DEF_VAR(                                              \
+      CTX,                                                                 \
+      STATIC_CORO_DETAIL_VAR_TYPE(decl),                                   \
+      STATIC_CORO_DETAIL_VAR_NAME(decl),                                   \
+      STATIC_CORO_DETAIL_VAR_INIT(decl))
+
+#define STATIC_CORO_DETAIL_DEF_VAR_ITEM_0(CTX, decl)
+
+#define STATIC_CORO_DETAIL_DEF_VAR_ITEM_SELECT_I(is_paren, CTX, decl)      \
+  STATIC_CORO_DETAIL_DEF_VAR_ITEM_##is_paren(CTX, decl)
+#define STATIC_CORO_DETAIL_DEF_VAR_ITEM_SELECT(is_paren, CTX, decl)        \
+  STATIC_CORO_DETAIL_DEF_VAR_ITEM_SELECT_I(is_paren, CTX, decl)
+#define STATIC_CORO_DETAIL_DEF_VAR_ITEM(CTX, decl)                         \
+  STATIC_CORO_DETAIL_DEF_VAR_ITEM_SELECT(                                  \
+      STATIC_CORO_DETAIL_IS_PAREN(decl), CTX, decl)
+
+#define STATIC_CORO_DETAIL_COUNT_I(                                         \
+    _1, _2, _3, _4, _5, _6, _7, _8, _9, _10,                              \
+    _11, _12, _13, _14, _15, _16, _17, N, ...) N
+#define STATIC_CORO_DETAIL_COUNT(...)                                      \
+  STATIC_CORO_DETAIL_COUNT_I(                                              \
+      __VA_ARGS__, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1)
+
+#define STATIC_CORO_DETAIL_FOR_EACH_1(M, CTX, A) M(CTX, A)
+#define STATIC_CORO_DETAIL_FOR_EACH_2(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_1(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_3(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_2(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_4(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_3(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_5(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_4(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_6(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_5(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_7(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_6(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_8(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_7(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_9(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_8(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_10(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_9(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_11(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_10(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_12(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_11(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_13(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_12(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_14(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_13(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_15(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_14(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_16(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_15(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_17(M, CTX, A, ...) \
+  M(CTX, A) STATIC_CORO_DETAIL_FOR_EACH_16(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_DISPATCH_I(N, M, CTX, ...) \
+  STATIC_CORO_DETAIL_FOR_EACH_##N(M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH_DISPATCH(N, M, CTX, ...) \
+  STATIC_CORO_DETAIL_FOR_EACH_DISPATCH_I(N, M, CTX, __VA_ARGS__)
+#define STATIC_CORO_DETAIL_FOR_EACH(M, CTX, ...) \
+  STATIC_CORO_DETAIL_FOR_EACH_DISPATCH( \
+      STATIC_CORO_DETAIL_COUNT(__VA_ARGS__), M, CTX, __VA_ARGS__)
+
 #define STATIC_CORO_BEGIN(__Self_, ...)                                    \
-  __VA_ARGS__                                                              \
+  STATIC_CORO_DETAIL_FOR_EACH(                                             \
+      STATIC_CORO_DETAIL_DEF_VAR_ITEM, __Self_, __VA_ARGS__,)              \
   if constexpr (!requires { __Self_.is_finish_var_def(); }) {              \
     return static_cast<::static_coro::detail::finish_var_def*>(nullptr);   \
   } else {                                                                 \
@@ -1113,10 +1186,9 @@ void test() {
     // auto sndr = static_coro::make_sender_with_context<sig>(
     //     [](auto& ctx) noexcept {
     //       STATIC_CORO_BEGIN(ctx,
-    //         STATIC_CORO_DEF_VAR(ctx, int, max, 100)
-    //         STATIC_CORO_DEF_VAR(ctx, int, i, 0)
-    //         STATIC_CORO_DEF_VAR(ctx, unsigned long, sum, 0)
-    //       )
+    //         (int, max, 100),
+    //         (int, i, 0),
+    //         (unsigned long, sum, 0))
     //       for (; ctx.i < ctx.max; ++ctx.i) {
     //         STATIC_CORO_AWAIT(stdexec::just(ctx.i + 1) |
     //                              stdexec::then([&](int x) noexcept { ctx.sum +=

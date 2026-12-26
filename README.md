@@ -77,8 +77,8 @@ and does not need extra context, pass only the completion signatures:
 auto sndr = static_coro::make_sender_with_context<sigs>(
     [](auto &ctx) noexcept {
         STATIC_CORO_BEGIN(ctx,
-            STATIC_CORO_DEF_VAR(ctx, int, i, 0)
-            STATIC_CORO_DEF_VAR(ctx, std::uint64_t, sum, 0))
+            (int, i, 0),
+            (std::uint64_t, sum, 0))
         for (; ctx.i < 10; ++ctx.i) {
             STATIC_CORO_AWAIT(stdexec::just(ctx.i + 1) |
                               stdexec::then([&](int v) noexcept {
@@ -119,7 +119,7 @@ arguments.
 ### Local variables
 
 Ordinary automatic locals cannot survive an await. To keep a local across
-awaits, declare it with `STATIC_CORO_DEF_VAR` in the extra arguments of
+awaits, add a `(type, name, init...)` declaration to the extra arguments of
 `STATIC_CORO_BEGIN`. The library fuses the local holders into the operation
 state context before probing, so the locals are stored inline in the operation
 state and accessed through `ctx`:
@@ -135,8 +135,8 @@ struct locals_work
     static constexpr auto resume(auto &ctx) noexcept
     {
         STATIC_CORO_BEGIN(ctx,
-            STATIC_CORO_DEF_VAR(ctx, int, i, ctx.max / 2)
-            STATIC_CORO_DEF_VAR(ctx, std::uint64_t, sum, 0))
+            (int, i, ctx.max / 2),
+            (std::uint64_t, sum, 0))
         for (; ctx.i < ctx.max; ++ctx.i)
         {
             STATIC_CORO_AWAIT(stdexec::just(ctx.i) |
@@ -150,13 +150,13 @@ struct locals_work
 };
 ```
 
-`STATIC_CORO_DEF_VAR(ctx, type, name, init...)` direct-initializes `type`
-from the trailing constructor arguments. Do not put commas between adjacent
-declarations. Locals are initialized in declaration order and may reference
-the functor/context state and earlier locals through `ctx`; they are destroyed
-in reverse order when the operation state is destroyed. Wrap `type` in
-parentheses if it contains a comma; for example,
-`STATIC_CORO_DEF_VAR(ctx, (std::pair<int, int>), p, 1, 2)`.
+Declarations are comma-separated parenthesized tuples `(type, name, init...)`,
+up to 16 locals per coroutine. Each local is direct-initialized from the
+trailing constructor arguments and initialized in declaration order; it may
+reference the functor/context state and earlier locals through `ctx`, and is
+destroyed in reverse order when the operation state is destroyed. Wrap `type`
+in extra parentheses if it contains a comma; for example,
+`((std::pair<int, int>), p, 1, 2)`.
 
 Locals are initialized when the operation state is constructed, before
 `start`. During the compile-time probe the holder activates a placeholder union
@@ -180,7 +180,8 @@ Requirements:
 - `resume` must be `constexpr`, and may either be `noexcept` or throw
 - Awaited error types must fit in `STATIC_CORO_MAX_ERROR_SIZE` (32 bytes by
   default) and satisfy the alignment limit
-- Ordinary locals cannot survive an await; use `STATIC_CORO_DEF_VAR` (see
+- Ordinary locals cannot survive an await; use `(type, name, init...)`
+  declarations in `STATIC_CORO_BEGIN` (see
   [Local variables](#local-variables)) or store state in the functor/context
 - Every runtime path must finish with `STATIC_CORO_RETURN_VALUE`,
   `STATIC_CORO_RETURN`, `STATIC_CORO_THROW`, or `STATIC_CORO_STOP`. These macros

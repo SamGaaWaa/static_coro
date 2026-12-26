@@ -111,6 +111,13 @@
  * @c stdexec::set_error_t(std::exception_ptr). When @c resume is @c noexcept,
  * @c set_error_t(std::exception_ptr) is not required.
  *
+ * Every runtime control path must end by calling one of
+ * @c STATIC_CORO_RETURN_VALUE, @c STATIC_CORO_RETURN, @c STATIC_CORO_THROW, or
+ * @c STATIC_CORO_STOP. These macros return an internal placeholder type, so a
+ * path that falls through without completing makes @c resume a non-void
+ * function with a missing return and triggers the compiler's return-type
+ * warning.
+ *
  * Error and stop signals are forwarded with their original types. For example:
  *
  * @code
@@ -664,6 +671,8 @@ struct finish_var_def {
   static constexpr bool is_finish_var_def() noexcept { return true; }
 };
 
+struct finish_placeholder {};
+
 template <class Base, class D>
 struct fuse_context {
   struct __var : Base, D {
@@ -952,16 +961,26 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
     constexpr int __coro_start_line__ = __LINE__;                          \
     auto& __self = (__Self_);                                              \
     using __self_t = std::decay_t<decltype(__self)>;                       \
+    using __coro_placeholder_t =                                           \
+        ::static_coro::detail::finish_placeholder;                         \
     ::static_coro::detail::finish_guard<!__self_t::__probe_op_state_size()> \
         __coro_guard__;                                                    \
-    switch (__self.__state())                                              \
+    switch (__self.__state()) {                                            \
     case 0: {
 
 #define STATIC_CORO_END                                                \
   }                                                                    \
+    break;                                                             \
+  default:                                                             \
+    if constexpr (__self_t::__probe_op_state_size()) {                 \
+      break;                                                           \
+    } else {                                                           \
+      return __coro_placeholder_t{};                                   \
+    }                                                                  \
+  }                                                                    \
   if constexpr (__self_t::__probe_op_state_size()) {                   \
     __self.__op_storage_info()->line = __LINE__ - __coro_start_line__; \
-    return;                                                            \
+    return __coro_placeholder_t{};                                     \
   }                                                                    \
   }
 
@@ -972,22 +991,24 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
     using __env_t =                                                            \
         std::decay_t<decltype(::stdexec::get_env(__self.__get_receiver()))>;   \
     using __op_t = ::stdexec::connect_result_t<                                \
-        __sndr_t, ::static_coro::detail::resume_receiver<__self_t>>;        \
+        __sndr_t, ::static_coro::detail::resume_receiver<__self_t>>;           \
     constexpr std::size_t __error_size =                                       \
-        ::static_coro::detail::error_trait<                                 \
+        ::static_coro::detail::error_trait<                                    \
             ::stdexec::error_types_of_t<__sndr_t, __env_t>>::size;             \
     constexpr std::size_t __error_align =                                      \
-        ::static_coro::detail::error_trait<                                 \
+        ::static_coro::detail::error_trait<                                    \
             ::stdexec::error_types_of_t<__sndr_t, __env_t>>::align;            \
     static_assert(__error_size <= STATIC_CORO_MAX_ERROR_SIZE);                 \
     static_assert(__error_align <= alignof(std::max_align_t));                 \
-    constexpr bool __sends_error = ::static_coro::detail::error_trait<      \
-        ::stdexec::error_types_of_t<__sndr_t, __env_t>>::has_error;            \
-    constexpr bool __sends_stop = ::stdexec::sends_stopped<__sndr_t, __env_t>; \
+    constexpr bool __sends_error =                                             \
+        ::static_coro::detail::error_trait<                                    \
+            ::stdexec::error_types_of_t<__sndr_t, __env_t>>::has_error;        \
+    constexpr bool __sends_stop =                                              \
+        ::stdexec::sends_stopped<__sndr_t, __env_t>;                           \
     if constexpr (__self_t::__probe_op_state_size()) {                         \
       __self.__op_storage_info()->size = sizeof(__op_t);                       \
       __self.__op_storage_info()->align = alignof(__op_t);                     \
-      return;                                                                  \
+      return __coro_placeholder_t{};                                           \
     } else if (__self.__state() == (__LINE__ - __coro_start_line__)) {         \
       std::destroy_at(                                                         \
           static_cast<__op_t*>(static_cast<void*>(__self.__get_storage())));   \
@@ -995,7 +1016,7 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
         if (__self.__stopped()) {                                              \
           __coro_guard__.dismiss();                                            \
           ::stdexec::set_stopped(std::move(__self.__get_receiver()));          \
-          return;                                                              \
+          return __coro_placeholder_t{};                                       \
         }                                                                      \
       } else {                                                                 \
         if (__self.__stopped()) [[unlikely]]                                   \
@@ -1005,7 +1026,7 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
         if (__self.__failed()) {                                               \
           __coro_guard__.dismiss();                                            \
           __self.__dispatch_error();                                           \
-          return;                                                              \
+          return __coro_placeholder_t{};                                       \
         }                                                                      \
       } else {                                                                 \
         if (__self.__failed()) [[unlikely]]                                    \
@@ -1016,7 +1037,7 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
       __self.__spawn((__VA_ARGS__));                                           \
       __self.__set_state(__LINE__ - __coro_start_line__);                      \
       __coro_guard__.dismiss();                                                \
-      return;                                                                  \
+      return __coro_placeholder_t{};                                           \
     }                                                                          \
   }
 
@@ -1024,28 +1045,28 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
   {                                                                          \
     __coro_guard__.dismiss();                                                \
     ::stdexec::set_value(std::move(__self.__get_receiver()), (__VA_ARGS__)); \
-    return;                                                                  \
+    return __coro_placeholder_t{};                                           \
   }
 
-#define STATIC_CORO_RETURN                                 \
-  {                                                           \
-    __coro_guard__.dismiss();                                 \
+#define STATIC_CORO_RETURN                                     \
+  {                                                            \
+    __coro_guard__.dismiss();                                  \
     ::stdexec::set_value(std::move(__self.__get_receiver())); \
-    return;                                                   \
+    return __coro_placeholder_t{};                            \
   }
 
 #define STATIC_CORO_THROW(__E_)                                    \
   {                                                                   \
     __coro_guard__.dismiss();                                         \
     ::stdexec::set_error(std::move(__self.__get_receiver()), (__E_)); \
-    return;                                                           \
+    return __coro_placeholder_t{};                                    \
   }
 
 #define STATIC_CORO_STOP                                     \
   {                                                             \
     __coro_guard__.dismiss();                                   \
     ::stdexec::set_stopped(std::move(__self.__get_receiver())); \
-    return;                                                     \
+    return __coro_placeholder_t{};                              \
   }
 
 /*

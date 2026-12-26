@@ -62,3 +62,13 @@ endfunction()
 
 add_compile_fail_test(static_coro_compile_fail_functor compile_fail_functor.cpp)
 add_compile_fail_test(static_coro_compile_fail_lambda compile_fail_lambda.cpp)
+if(NOT MSVC)
+    add_compile_fail_test(
+        static_coro_compile_fail_missing_completion
+        compile_fail_missing_completion.cpp
+    )
+    target_compile_options(
+        static_coro_compile_fail_missing_completion
+        PRIVATE -Werror=return-type
+    )
+endif()

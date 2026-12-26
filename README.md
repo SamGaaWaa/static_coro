@@ -182,6 +182,10 @@ Requirements:
   default) and satisfy the alignment limit
 - Ordinary locals cannot survive an await; use `STATIC_CORO_DEF_VAR` (see
   [Local variables](#local-variables)) or store state in the functor/context
+- Every runtime path must finish with `STATIC_CORO_RETURN_VALUE`,
+  `STATIC_CORO_RETURN`, `STATIC_CORO_THROW`, or `STATIC_CORO_STOP`. These macros
+  return an internal placeholder type, so a path that falls through triggers
+  the compiler's return-type warning
 - Pass the operation-state argument to `STATIC_CORO_BEGIN`, for example
   `STATIC_CORO_BEGIN(ctx)`
 

@@ -162,6 +162,33 @@ Locals are initialized when the operation state is constructed, before
 `start`. During the compile-time probe the holder activates a placeholder union
 member instead, so local initializers are not evaluated at compile time.
 
+### Returning a sender
+
+Use `STATIC_CORO_RETURN_SENDER(sender)` to end the coroutine by connecting the
+sender directly to the downstream receiver and starting it:
+
+```cpp
+struct forward_work
+{
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx)
+        STATIC_CORO_RETURN_SENDER(stdexec::just(42));
+        STATIC_CORO_END
+    }
+};
+```
+
+The returned sender's value, error, and stopped completions are forwarded
+directly to the receiver, along with the receiver environment (stop token,
+allocator, etc.). Its completion signatures must be included in the
+coroutine's declared `completion_signatures`.
+
+Each `STATIC_CORO_RETURN_SENDER` must be on its own line. Its operation state
+is stored in the coroutine frame buffer and cleaned up when it completes.
+Returned sender errors are forwarded directly, so they are not limited by
+`STATIC_CORO_MAX_ERROR_SIZE`.
+
 Requirements:
 
 - C++20
@@ -184,9 +211,10 @@ Requirements:
   declarations in `STATIC_CORO_BEGIN` (see
   [Local variables](#local-variables)) or store state in the functor/context
 - Every runtime path must finish with `STATIC_CORO_RETURN_VALUE`,
-  `STATIC_CORO_RETURN`, `STATIC_CORO_THROW`, or `STATIC_CORO_STOP`. These macros
-  return an internal placeholder type, so a path that falls through triggers
-  the compiler's return-type warning
+  `STATIC_CORO_RETURN`, `STATIC_CORO_THROW`, `STATIC_CORO_STOP`, or
+  `STATIC_CORO_RETURN_SENDER`. These macros return an internal placeholder
+  type, so a path that falls through triggers the compiler's return-type
+  warning
 - Pass the operation-state argument to `STATIC_CORO_BEGIN`, for example
   `STATIC_CORO_BEGIN(ctx)`
 
@@ -198,14 +226,15 @@ Exception handling is determined by whether `resume` is declared `noexcept`:
 
 - If `resume` is `noexcept`, the receiver is not required to accept
   `set_error(std::exception_ptr)`. No implicit `exception_ptr` completion is
-  generated. If an awaited sender completes with `std::exception_ptr`,
-  `std::terminate()` is called instead of propagating that error. Non-exception
-  error types are still forwarded normally.
+  generated. If an awaited or returned sender completes with
+  `std::exception_ptr`, `std::terminate()` is called instead of propagating
+  that error. Non-exception error types are still forwarded normally.
 - If `resume` is not `noexcept`, the receiver must accept
   `set_error(std::exception_ptr)`; otherwise compilation fails. Exceptions
   thrown by `resume` are caught and forwarded with `stdexec::set_error` using
   `std::current_exception()`. Add `stdexec::set_error_t(std::exception_ptr)` to
-  the sender's completion signatures.
+  the sender's completion signatures. A returned sender completing with
+  `std::exception_ptr` forwards that error directly to the receiver.
 
 ```cpp
 struct maybe_throw {
@@ -292,10 +321,15 @@ be found. It covers:
 - exceptions thrown from `resume` (before and after an await, and from context
   lambdas) propagating through `set_error(std::exception_ptr)` when `resume` is
   not `noexcept`
+- returned senders via `STATIC_CORO_RETURN_SENDER`, including synchronous and
+  asynchronous completion, error/stopped forwarding, downstream receiver
+  destroying the operation state, and `noexcept` termination on
+  `std::exception_ptr`
 - `noexcept resume` with receivers that do not support
   `set_error(std::exception_ptr)`, including non-exception error forwarding
-- termination when a `noexcept resume` awaits a sender that completes with
-  `std::exception_ptr` (death tests for both functor and context lambda)
+- termination when a `noexcept resume` awaits a sender or returns a sender that
+  completes with `std::exception_ptr` (death tests for functors, context
+  lambdas, and returned senders)
 - compile-fail tests verifying that non-`noexcept` functors and lambdas require
   receivers to support `set_error(std::exception_ptr)`
 

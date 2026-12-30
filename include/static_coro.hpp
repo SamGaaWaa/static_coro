@@ -97,8 +97,8 @@
  * @c (type, name, init...) declarations to @c STATIC_CORO_BEGIN to hoist local
  * variables into the operation state; see @par Local variables.
  * @li Place @c STATIC_CORO_BEGIN at the start of the body, and put each
- * @c STATIC_CORO_AWAIT and @c STATIC_CORO_END on its own line. The line
- * offset is used as the resume state.
+ * @c STATIC_CORO_AWAIT, @c STATIC_CORO_RETURN_SENDER, and @c STATIC_CORO_END on
+ * its own line. The line offset is used as the resume state.
  *
  * @par Completion
  *
@@ -112,11 +112,11 @@
  * @c set_error_t(std::exception_ptr) is not required.
  *
  * Every runtime control path must end by calling one of
- * @c STATIC_CORO_RETURN_VALUE, @c STATIC_CORO_RETURN, @c STATIC_CORO_THROW, or
- * @c STATIC_CORO_STOP. These macros return an internal placeholder type, so a
- * path that falls through without completing makes @c resume a non-void
- * function with a missing return and triggers the compiler's return-type
- * warning.
+ * @c STATIC_CORO_RETURN_VALUE, @c STATIC_CORO_RETURN, @c STATIC_CORO_THROW,
+ * @c STATIC_CORO_STOP, or @c STATIC_CORO_RETURN_SENDER. These macros return an
+ * internal placeholder type, so a path that falls through without completing
+ * makes @c resume a non-void function with a missing return and triggers the
+ * compiler's return-type warning.
  *
  * Error and stop signals are forwarded with their original types. For example:
  *
@@ -131,6 +131,30 @@
  * auto sndr2 = static_coro::make_sender<work, sigs>(42);
  * @endcode
  *
+ * @par Returning a sender
+ *
+ * @c STATIC_CORO_RETURN_SENDER(sender) ends the coroutine by connecting the
+ * sender directly to the downstream receiver and starting it. Value, error,
+ * and stopped completions, as well as the receiver environment, are forwarded
+ * directly; the sender's completion signatures must be included in the
+ * coroutine's declared @c completion_signatures.
+ *
+ * @code
+ * struct forward_work {
+ *   static constexpr auto resume(auto& ctx) noexcept {
+ *     STATIC_CORO_BEGIN(ctx)
+ *     STATIC_CORO_RETURN_SENDER(stdexec::just(42));
+ *     STATIC_CORO_END
+ *   }
+ * };
+ * @endcode
+ *
+ * The returned sender's operation state is stored in the coroutine's frame
+ * buffer and is cleaned up when it completes. Put each
+ * @c STATIC_CORO_RETURN_SENDER on its own line. Returned sender errors are
+ * forwarded directly to the receiver, so they are not limited by
+ * @c STATIC_CORO_MAX_ERROR_SIZE.
+ *
  * @par Exceptions
  *
  * Exception handling is determined by the @c noexcept specification of
@@ -138,7 +162,7 @@
  *
  * @li If @c resume is declared @c noexcept, the receiver is not required to
  * accept @c set_error(std::exception_ptr). No implicit @c exception_ptr
- * completion is generated. If an awaited sender completes with
+ * completion is generated. If an awaited or returned sender completes with
  * @c std::exception_ptr, @c std::terminate() is called instead of propagating
  * that error. Non-exception error types are still forwarded normally.
  * @li If @c resume is not declared @c noexcept, the receiver must accept
@@ -146,7 +170,8 @@
  * thrown by @c resume are caught and forwarded using
  * @c stdexec::set_error with @c std::current_exception(). Add
  * @c stdexec::set_error_t(std::exception_ptr) to the sender's completion
- * signatures.
+ * signatures. A returned sender completing with @c std::exception_ptr
+ * forwards that error directly to the receiver.
  *
  * @code
  * struct maybe_throw {
@@ -392,6 +417,89 @@ struct resume_receiver {
   constexpr auto get_env() const noexcept {
     return stdexec::get_env(self->__get_receiver());
   }
+};
+
+template <class Sender, class ParentOp>
+struct return_sender_op;
+
+template <class Sender, class ParentOp>
+struct return_sender_receiver {
+  using receiver_concept = stdexec::receiver_tag;
+  using self_t = return_sender_op<Sender, ParentOp>;
+
+  ParentOp* parent;
+
+  constexpr self_t* self() const noexcept {
+    return static_cast<self_t*>(
+        static_cast<void*>(parent->__get_storage()));
+  }
+
+  template <class... Args>
+  constexpr void set_value(Args&&... args) noexcept {
+    auto* p = parent;
+    auto* s = self();
+    auto values =
+        std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...);
+    std::destroy_at(s);
+    std::apply(
+        [p](auto&&... vals) noexcept {
+          stdexec::set_value(std::move(p->__get_receiver()),
+                             std::forward<decltype(vals)>(vals)...);
+        },
+        std::move(values));
+  }
+
+  template <class E>
+  constexpr void set_error(E&& e) noexcept {
+    if constexpr (std::same_as<std::decay_t<E>, std::exception_ptr>) {
+      if constexpr (!ParentOp::__resume_throws()) {
+        std::terminate();
+      } else {
+        auto* p = parent;
+        auto* s = self();
+        std::decay_t<E> err(std::forward<E>(e));
+        std::destroy_at(s);
+        stdexec::set_error(std::move(p->__get_receiver()), std::move(err));
+      }
+    } else {
+      auto* p = parent;
+      auto* s = self();
+      std::decay_t<E> err(std::forward<E>(e));
+      std::destroy_at(s);
+      stdexec::set_error(std::move(p->__get_receiver()), std::move(err));
+    }
+  }
+
+  constexpr void set_stopped() noexcept {
+    auto* p = parent;
+    auto* s = self();
+    std::destroy_at(s);
+    stdexec::set_stopped(std::move(p->__get_receiver()));
+  }
+
+  constexpr auto get_env() const noexcept {
+    return stdexec::get_env(parent->__get_receiver());
+  }
+};
+
+template <class Sender, class ParentOp>
+struct return_sender_op {
+  using operation_state_concept = stdexec::operation_state_tag;
+  using receiver_t = return_sender_receiver<Sender, ParentOp>;
+  using child_t = stdexec::connect_result_t<Sender, receiver_t>;
+
+  child_t child;
+
+  template <class S>
+  constexpr return_sender_op(ParentOp* p, S&& s)
+      : child(stdexec::connect(std::forward<S>(s), receiver_t{p})) {}
+
+  return_sender_op(const return_sender_op&) = delete;
+  return_sender_op(return_sender_op&&) = delete;
+  return_sender_op& operator=(const return_sender_op&) = delete;
+  return_sender_op& operator=(return_sender_op&&) = delete;
+
+  void start() & noexcept { stdexec::start(child); }
 };
 
 template <bool Probe>
@@ -1112,6 +1220,27 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
       __coro_guard__.dismiss();                                                \
       return __coro_placeholder_t{};                                           \
     }                                                                          \
+  }
+
+#define STATIC_CORO_RETURN_SENDER(...)                                     \
+  {                                                                        \
+    case (__LINE__ - __coro_start_line__): {                               \
+      static_assert(__LINE__ - __coro_start_line__ > 0);                   \
+      using __sndr_t = std::decay_t<decltype((__VA_ARGS__))>;              \
+      using __op_t = ::static_coro::detail::return_sender_op<              \
+          __sndr_t, __self_t>;                                             \
+      if constexpr (__self_t::__probe_op_state_size()) {                   \
+        __self.__op_storage_info()->size = sizeof(__op_t);                 \
+        __self.__op_storage_info()->align = alignof(__op_t);               \
+        return __coro_placeholder_t{};                                     \
+      } else {                                                             \
+        __coro_guard__.dismiss();                                          \
+        auto* __op = ::new (static_cast<void*>(__self.__get_storage()))    \
+            __op_t(&__self, (__VA_ARGS__));                                \
+        ::stdexec::start(*__op);                                           \
+        return __coro_placeholder_t{};                                     \
+      }                                                                    \
+    }                                                                      \
   }
 
 #define STATIC_CORO_RETURN_VALUE(...)                                     \

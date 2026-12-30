@@ -965,11 +965,277 @@ TEST(StaticCoro, NoexceptContextlessLambdaAllowsValueOnlyReceiver)
     EXPECT_EQ(value, 13);
 }
 
+struct return_sender_value_work
+{
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx)
+        STATIC_CORO_RETURN_SENDER(stdexec::just(42));
+        STATIC_CORO_END
+    }
+};
+
+TEST(StaticCoro, ReturnSenderValue)
+{
+    auto [value] = stdexec::sync_wait(
+                       static_coro::make_sender<return_sender_value_work,
+                                                int_signatures>())
+                       .value();
+    EXPECT_EQ(value, 42);
+}
+
+using empty_value_signatures = static_coro::completion_signatures<
+    stdexec::set_value_t()>;
+
+struct return_sender_empty_value_work
+{
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx)
+        STATIC_CORO_RETURN_SENDER(stdexec::just());
+        STATIC_CORO_END
+    }
+};
+
+struct empty_value_receiver
+{
+    using receiver_concept = stdexec::receiver_tag;
+
+    int *called = nullptr;
+
+    void set_value() noexcept { *called = 1; }
+    auto get_env() const noexcept { return stdexec::env<>{}; }
+};
+
+TEST(StaticCoro, ReturnSenderEmptyValue)
+{
+    int called = 0;
+    auto op = stdexec::connect(
+        static_coro::make_sender<return_sender_empty_value_work,
+                                 empty_value_signatures>(),
+        empty_value_receiver{&called});
+    stdexec::start(op);
+    EXPECT_EQ(called, 1);
+}
+
+struct return_sender_error_work
+{
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx)
+        STATIC_CORO_RETURN_SENDER(stdexec::just_error(42));
+        STATIC_CORO_END
+    }
+};
+
+TEST(StaticCoro, ReturnSenderError)
+{
+    int error = 0;
+    auto op = stdexec::connect(
+        static_coro::make_sender<return_sender_error_work,
+                                 int_error_signatures>(),
+        int_error_receiver{&error});
+    stdexec::start(op);
+    EXPECT_EQ(error, 42);
+}
+
+struct return_sender_stop_work
+{
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx)
+        STATIC_CORO_RETURN_SENDER(stdexec::just_stopped());
+        STATIC_CORO_END
+    }
+};
+
+TEST(StaticCoro, ReturnSenderStopped)
+{
+    record out;
+    auto op = stdexec::connect(
+        static_coro::make_sender<return_sender_stop_work, stop_signatures>(),
+        recording_receiver{&out, {}});
+    stdexec::start(op);
+    EXPECT_EQ(out.k, record::kind::stopped);
+}
+
+struct return_sender_async_work
+{
+    deferred_control *control = nullptr;
+
+    constexpr return_sender_async_work() = default;
+    constexpr explicit return_sender_async_work(deferred_control *c)
+        : control(c)
+    {
+    }
+
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx)
+        STATIC_CORO_RETURN_SENDER(deferred_sender{ctx.control});
+        STATIC_CORO_END
+    }
+};
+
+TEST(StaticCoro, ReturnSenderAsync)
+{
+    record out;
+    deferred_control control;
+    auto op = stdexec::connect(
+        static_coro::make_sender<return_sender_async_work, async_signatures>(
+            &control),
+        recording_receiver{&out, {}});
+    stdexec::start(op);
+    ASSERT_TRUE(control.complete_value);
+    control.complete_value();
+    EXPECT_EQ(out.k, record::kind::value);
+    EXPECT_EQ(out.value, 42u);
+}
+
+struct return_sender_after_await_work
+{
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx, (int, base, 40))
+        STATIC_CORO_AWAIT(stdexec::just());
+        STATIC_CORO_RETURN_SENDER(stdexec::just(ctx.base + 2));
+        STATIC_CORO_END
+    }
+};
+
+TEST(StaticCoro, ReturnSenderAfterAwait)
+{
+    auto [value] = stdexec::sync_wait(
+                       static_coro::make_sender<return_sender_after_await_work,
+                                                int_signatures>())
+                       .value();
+    EXPECT_EQ(value, 42);
+}
+
+struct return_sender_branch_work
+{
+    bool first = true;
+
+    constexpr return_sender_branch_work() = default;
+    constexpr explicit return_sender_branch_work(bool f) : first(f) {}
+
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx)
+        if (ctx.first)
+            STATIC_CORO_RETURN_SENDER(stdexec::just(1));
+        STATIC_CORO_RETURN_SENDER(stdexec::just(2));
+        STATIC_CORO_END
+    }
+};
+
+TEST(StaticCoro, ReturnSenderBranches)
+{
+    auto [first] = stdexec::sync_wait(
+                       static_coro::make_sender<return_sender_branch_work,
+                                                int_signatures>(true))
+                       .value();
+    EXPECT_EQ(first, 1);
+
+    auto [second] = stdexec::sync_wait(
+                        static_coro::make_sender<return_sender_branch_work,
+                                                 int_signatures>(false))
+                        .value();
+    EXPECT_EQ(second, 2);
+}
+
+struct return_sender_exception_work
+{
+    static constexpr auto resume(auto &ctx)
+    {
+        STATIC_CORO_BEGIN(ctx)
+        STATIC_CORO_RETURN_SENDER(stdexec::just_error(
+            std::make_exception_ptr(std::runtime_error("return sender"))));
+        STATIC_CORO_END
+    }
+};
+
+TEST(StaticCoro, ReturnSenderExceptionPropagates)
+{
+    try
+    {
+        (void)stdexec::sync_wait(
+            static_coro::make_sender<return_sender_exception_work,
+                                     throwing_signatures>());
+        FAIL() << "expected an exception";
+    }
+    catch (std::runtime_error const &e)
+    {
+        EXPECT_EQ(std::string(e.what()), "return sender");
+    }
+}
+
+struct delete_control
+{
+    void *op = nullptr;
+    void (*destroy)(void *) noexcept = nullptr;
+};
+
+struct self_deleting_receiver
+{
+    using receiver_concept = stdexec::receiver_tag;
+
+    int *value = nullptr;
+    delete_control *control = nullptr;
+
+    void set_value(int v) noexcept
+    {
+        *value = v;
+        auto *c = control;
+        c->destroy(c->op);
+    }
+
+    auto get_env() const noexcept { return stdexec::env<>{}; }
+};
+
+TEST(StaticCoro, ReturnSenderDownstreamDestroysOperation)
+{
+    int value = 0;
+    delete_control control;
+    auto sndr = static_coro::make_sender<return_sender_value_work,
+                                         int_signatures>();
+    using op_t = decltype(stdexec::connect(
+        std::move(sndr), self_deleting_receiver{&value, &control}));
+    auto *op = new op_t(stdexec::connect(
+        std::move(sndr), self_deleting_receiver{&value, &control}));
+    control.op = op;
+    control.destroy = +[](void *p) noexcept {
+        delete static_cast<op_t *>(p);
+    };
+
+    stdexec::start(*op);
+    EXPECT_EQ(value, 42);
+}
+
+struct noexcept_return_sender_exception_work
+{
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx)
+        STATIC_CORO_RETURN_SENDER(stdexec::just_error(
+            std::make_exception_ptr(std::runtime_error("noexcept"))));
+        STATIC_CORO_END
+    }
+};
+
 #if GTEST_HAS_DEATH_TEST
 void start_noexcept_exception_ptr_functor()
 {
     auto sndr =
         static_coro::make_sender<noexcept_fail_work, int_signatures>();
+    auto op = stdexec::connect(std::move(sndr), value_only_receiver{});
+    stdexec::start(op);
+}
+
+void start_noexcept_return_sender_exception_ptr()
+{
+    auto sndr = static_coro::make_sender<
+        noexcept_return_sender_exception_work, int_signatures>();
     auto op = stdexec::connect(std::move(sndr), value_only_receiver{});
     stdexec::start(op);
 }
@@ -999,6 +1265,11 @@ TEST(StaticCoroDeathTest, NoexceptResumeAwaitedExceptionPtrTerminates)
 TEST(StaticCoroDeathTest, NoexceptContextLambdaAwaitedExceptionPtrTerminates)
 {
     EXPECT_DEATH(start_noexcept_exception_ptr_lambda(), "");
+}
+
+TEST(StaticCoroDeathTest, NoexceptReturnSenderExceptionPtrTerminates)
+{
+    EXPECT_DEATH(start_noexcept_return_sender_exception_ptr(), "");
 }
 #endif
 

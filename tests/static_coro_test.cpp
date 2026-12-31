@@ -965,6 +965,74 @@ TEST(StaticCoro, NoexceptContextlessLambdaAllowsValueOnlyReceiver)
     EXPECT_EQ(value, 13);
 }
 
+struct await_into_single_work
+{
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx, (int, value, 0))
+        STATIC_CORO_AWAIT_INTO(ctx.value, stdexec::just(42));
+        STATIC_CORO_RETURN_VALUE(ctx.value)
+        STATIC_CORO_END
+    }
+};
+
+TEST(StaticCoro, AwaitIntoSingleTarget)
+{
+    auto [value] = stdexec::sync_wait(
+                       static_coro::make_sender<await_into_single_work,
+                                                int_signatures>())
+                       .value();
+    EXPECT_EQ(value, 42);
+}
+
+struct await_into_multi_work
+{
+    int a = 0;
+    int b = 0;
+
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx)
+        STATIC_CORO_AWAIT_INTO((ctx.a, ctx.b), stdexec::just(3, 4));
+        STATIC_CORO_RETURN_VALUE(ctx.a + ctx.b)
+        STATIC_CORO_END
+    }
+};
+
+TEST(StaticCoro, AwaitIntoMultipleTargets)
+{
+    auto [value] = stdexec::sync_wait(
+                       static_coro::make_sender<await_into_multi_work,
+                                                int_signatures>())
+                       .value();
+    EXPECT_EQ(value, 7);
+}
+
+struct await_into_piped_work
+{
+    int value = 0;
+
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx)
+        STATIC_CORO_AWAIT_INTO(
+            ctx.value,
+            stdexec::just(40) |
+                stdexec::then([](int v) noexcept { return v + 2; }));
+        STATIC_CORO_RETURN_VALUE(ctx.value)
+        STATIC_CORO_END
+    }
+};
+
+TEST(StaticCoro, AwaitIntoSingleTargetWithPipedSender)
+{
+    auto [value] = stdexec::sync_wait(
+                       static_coro::make_sender<await_into_piped_work,
+                                                int_signatures>())
+                       .value();
+    EXPECT_EQ(value, 42);
+}
+
 struct return_sender_value_work
 {
     static constexpr auto resume(auto &ctx) noexcept

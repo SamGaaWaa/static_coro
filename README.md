@@ -162,6 +162,26 @@ Locals are initialized when the operation state is constructed, before
 `start`. During the compile-time probe the holder activates a placeholder union
 member instead, so local initializers are not evaluated at compile time.
 
+### Assigning await results
+
+`STATIC_CORO_AWAIT_INTO(targets, sender)` awaits `sender` and assigns its
+completion values into existing lvalue targets according to `std::tie`. A
+single target does not need parentheses; multiple targets use a parenthesized
+tuple:
+
+```cpp
+STATIC_CORO_BEGIN(ctx, (int, x, 0), (int, y, 0))
+STATIC_CORO_AWAIT_INTO(ctx.x, stdexec::just(42));
+STATIC_CORO_AWAIT_INTO((ctx.x, ctx.y), stdexec::just(1, 2));
+STATIC_CORO_RETURN_VALUE(ctx.x + ctx.y)
+STATIC_CORO_END
+```
+
+The targets must outlive the await, so use hoisted locals or functor/context
+state. The target count must match the sender's value count.
+`STATIC_CORO_AWAIT_INTO` must be placed on its own line like
+`STATIC_CORO_AWAIT`.
+
 ### Returning a sender
 
 Use `STATIC_CORO_RETURN_SENDER(sender)` to end the coroutine by connecting the
@@ -317,7 +337,8 @@ be found. It covers:
 - stateless/contextless lambdas and context lambdas via
   `make_sender_with_context`, including immovable context objects
 - composition with sender adaptors (`then`, `when_all`) and nested coroutines
-- no-await coroutines and multiple await sender types
+- no-await coroutines, multiple await sender types, and
+  `STATIC_CORO_AWAIT_INTO` with single and multiple targets
 - exceptions thrown from `resume` (before and after an await, and from context
   lambdas) propagating through `set_error(std::exception_ptr)` when `resume` is
   not `noexcept`

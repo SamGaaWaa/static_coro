@@ -97,8 +97,9 @@
  * @c (type, name, init...) declarations to @c STATIC_CORO_BEGIN to hoist local
  * variables into the operation state; see @par Local variables.
  * @li Place @c STATIC_CORO_BEGIN at the start of the body, and put each
- * @c STATIC_CORO_AWAIT, @c STATIC_CORO_RETURN_SENDER, and @c STATIC_CORO_END on
- * its own line. The line offset is used as the resume state.
+ * @c STATIC_CORO_AWAIT, @c STATIC_CORO_AWAIT_INTO,
+ * @c STATIC_CORO_RETURN_SENDER, and @c STATIC_CORO_END on its own line. The
+ * line offset is used as the resume state.
  *
  * @par Completion
  *
@@ -130,6 +131,24 @@
  * // or, to pass constructor arguments to work:
  * auto sndr2 = static_coro::make_sender<work, sigs>(42);
  * @endcode
+ *
+ * @par Assigning await results
+ *
+ * @c STATIC_CORO_AWAIT_INTO(targets, sender) awaits @c sender and assigns its
+ * completion values into existing lvalue targets with @c std::tie. A single
+ * target does not need parentheses; multiple targets use a parenthesized list:
+ *
+ * @code
+ * STATIC_CORO_BEGIN(ctx, (int, x, 0), (int, y, 0))
+ * STATIC_CORO_AWAIT_INTO(ctx.x, stdexec::just(42));
+ * STATIC_CORO_AWAIT_INTO((ctx.x, ctx.y), stdexec::just(1, 2));
+ * STATIC_CORO_RETURN_VALUE(ctx.x + ctx.y)
+ * STATIC_CORO_END
+ * @endcode
+ *
+ * The targets must outlive the await, so use hoisted locals or functor/context
+ * state. The number of targets must match the number of values sent by the
+ * sender, and each target must be assignable from the corresponding value.
  *
  * @par Returning a sender
  *
@@ -1221,6 +1240,17 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
       return __coro_placeholder_t{};                                           \
     }                                                                          \
   }
+
+#define STATIC_CORO_AWAIT_INTO(targets, ...)                                \
+  STATIC_CORO_AWAIT((__VA_ARGS__) | ::stdexec::then(                        \
+      [t = ::std::tie(STATIC_CORO_UNPAREN(targets))](auto&&... vs) mutable  \
+          noexcept(noexcept(::std::tie(STATIC_CORO_UNPAREN(targets)) =      \
+              ::std::forward_as_tuple(                                      \
+                  ::std::forward<decltype(vs)>(vs)...)))                    \
+      {                                                                     \
+        t = ::std::forward_as_tuple(                                        \
+            ::std::forward<decltype(vs)>(vs)...);                           \
+      }))
 
 #define STATIC_CORO_RETURN_SENDER(...)                                     \
   {                                                                        \

@@ -521,6 +521,37 @@ struct return_sender_op {
   void start() & noexcept { stdexec::start(child); }
 };
 
+template <class... Targets>
+struct await_into_fn {
+  std::tuple<Targets&...> targets;
+
+  template <class... Values>
+    requires(sizeof...(Values) == sizeof...(Targets))
+  constexpr void operator()(Values&&... values) noexcept(
+      noexcept(assign(
+          std::declval<std::tuple<Targets&...>&>(),
+          std::index_sequence_for<Targets...>{},
+          std::declval<Values>()...))) {
+    assign(targets, std::index_sequence_for<Targets...>{},
+           std::forward<Values>(values)...);
+  }
+
+ private:
+  template <std::size_t... Is, class... Values>
+  static constexpr void assign(std::tuple<Targets&...>& t,
+                               std::index_sequence<Is...>,
+                               Values&&... values) noexcept(
+      noexcept(((std::get<Is>(t) = std::forward<Values>(values)), ...))) {
+    (((std::get<Is>(t) = std::forward<Values>(values)), ...));
+  }
+};
+
+template <class... Targets>
+constexpr await_into_fn<Targets...> make_await_into(
+    std::tuple<Targets&...> targets) noexcept {
+  return await_into_fn<Targets...>{std::move(targets)};
+}
+
 template <bool Probe>
 struct probe_support;
 
@@ -1243,14 +1274,8 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
 
 #define STATIC_CORO_AWAIT_INTO(targets, ...)                                \
   STATIC_CORO_AWAIT((__VA_ARGS__) | ::stdexec::then(                        \
-      [t = ::std::tie(STATIC_CORO_UNPAREN(targets))](auto&&... vs) mutable  \
-          noexcept(noexcept(::std::tie(STATIC_CORO_UNPAREN(targets)) =      \
-              ::std::forward_as_tuple(                                      \
-                  ::std::forward<decltype(vs)>(vs)...)))                    \
-      {                                                                     \
-        t = ::std::forward_as_tuple(                                        \
-            ::std::forward<decltype(vs)>(vs)...);                           \
-      }))
+      ::static_coro::detail::make_await_into(                               \
+          ::std::tie(STATIC_CORO_UNPAREN(targets)))))
 
 #define STATIC_CORO_RETURN_SENDER(...)                                     \
   {                                                                        \

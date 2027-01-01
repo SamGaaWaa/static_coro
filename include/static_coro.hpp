@@ -434,7 +434,7 @@ struct resume_receiver {
   }
 
   constexpr auto get_env() const noexcept {
-    return stdexec::get_env(self->__get_receiver());
+    return stdexec::get_env(self->get_receiver());
   }
 };
 
@@ -462,7 +462,7 @@ struct return_sender_receiver {
     std::destroy_at(s);
     std::apply(
         [p](auto&&... vals) noexcept {
-          stdexec::set_value(std::move(p->__get_receiver()),
+          stdexec::set_value(std::move(p->get_receiver()),
                              std::forward<decltype(vals)>(vals)...);
         },
         std::move(values));
@@ -478,14 +478,14 @@ struct return_sender_receiver {
         auto* s = self();
         std::decay_t<E> err(std::forward<E>(e));
         std::destroy_at(s);
-        stdexec::set_error(std::move(p->__get_receiver()), std::move(err));
+        stdexec::set_error(std::move(p->get_receiver()), std::move(err));
       }
     } else {
       auto* p = parent;
       auto* s = self();
       std::decay_t<E> err(std::forward<E>(e));
       std::destroy_at(s);
-      stdexec::set_error(std::move(p->__get_receiver()), std::move(err));
+      stdexec::set_error(std::move(p->get_receiver()), std::move(err));
     }
   }
 
@@ -493,11 +493,11 @@ struct return_sender_receiver {
     auto* p = parent;
     auto* s = self();
     std::destroy_at(s);
-    stdexec::set_stopped(std::move(p->__get_receiver()));
+    stdexec::set_stopped(std::move(p->get_receiver()));
   }
 
   constexpr auto get_env() const noexcept {
-    return stdexec::get_env(parent->__get_receiver());
+    return stdexec::get_env(parent->get_receiver());
   }
 };
 
@@ -690,7 +690,7 @@ struct operation_state_base {
   template <class E>
   void __error(E&& e) noexcept {
     using r_t =
-        std::decay_t<decltype(static_cast<Derived*>(this)->__get_receiver())>;
+        std::decay_t<decltype(static_cast<Derived*>(this)->get_receiver())>;
     if (_spawning) {
       _st->template emplace_error<r_t>(std::forward<E>(e));
       _st->s = drive_state::failed;
@@ -703,7 +703,7 @@ struct operation_state_base {
   }
 
   void __dispatch_error() noexcept {
-    _st->dispatch_error(static_cast<Derived*>(this)->__get_receiver());
+    _st->dispatch_error(static_cast<Derived*>(this)->get_receiver());
   }
 
   void start() & noexcept {
@@ -894,7 +894,7 @@ struct operation_core
     }
   }
 
-  constexpr auto& __get_receiver() noexcept { return *_r; }
+  constexpr auto& get_receiver() noexcept { return *_r; }
 
  private:
   std::optional<R> _r;
@@ -935,7 +935,7 @@ struct operation
         Functor::resume(*static_cast<operation*>(this));
       }
       STDEXEC_CATCH_ALL {
-          stdexec::set_error(std::move(this->__get_receiver()),
+          stdexec::set_error(std::move(this->get_receiver()),
                              std::current_exception());
       }
     }
@@ -1220,7 +1220,7 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
     static_assert(__LINE__ - __coro_start_line__ > 0);                         \
     using __sndr_t = std::decay_t<decltype((__VA_ARGS__))>;                    \
     using __env_t =                                                            \
-        std::decay_t<decltype(::stdexec::get_env(__self.__get_receiver()))>;   \
+        std::decay_t<decltype(::stdexec::get_env(__self.get_receiver()))>;   \
     using __op_t = ::stdexec::connect_result_t<                                \
         __sndr_t, ::static_coro::detail::resume_receiver<__self_t>>;           \
     constexpr std::size_t __error_size =                                       \
@@ -1246,7 +1246,7 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
       if constexpr (__sends_stop) {                                            \
         if (__self.__stopped()) {                                              \
           __coro_guard__.dismiss();                                            \
-          ::stdexec::set_stopped(std::move(__self.__get_receiver()));          \
+          ::stdexec::set_stopped(std::move(__self.get_receiver()));          \
           return __coro_placeholder_t{};                                       \
         }                                                                      \
       } else {                                                                 \
@@ -1301,28 +1301,28 @@ constexpr auto make_sender_with_context(Functor&& f, Args&&... args) {
 #define STATIC_CORO_RETURN_VALUE(...)                                     \
   {                                                                          \
     __coro_guard__.dismiss();                                                \
-    ::stdexec::set_value(std::move(__self.__get_receiver()), (__VA_ARGS__)); \
+    ::stdexec::set_value(std::move(__self.get_receiver()), (__VA_ARGS__)); \
     return __coro_placeholder_t{};                                           \
   }
 
 #define STATIC_CORO_RETURN                                     \
   {                                                            \
     __coro_guard__.dismiss();                                  \
-    ::stdexec::set_value(std::move(__self.__get_receiver())); \
+    ::stdexec::set_value(std::move(__self.get_receiver())); \
     return __coro_placeholder_t{};                            \
   }
 
 #define STATIC_CORO_THROW(__E_)                                    \
   {                                                                   \
     __coro_guard__.dismiss();                                         \
-    ::stdexec::set_error(std::move(__self.__get_receiver()), (__E_)); \
+    ::stdexec::set_error(std::move(__self.get_receiver()), (__E_)); \
     return __coro_placeholder_t{};                                    \
   }
 
 #define STATIC_CORO_STOP                                     \
   {                                                             \
     __coro_guard__.dismiss();                                   \
-    ::stdexec::set_stopped(std::move(__self.__get_receiver())); \
+    ::stdexec::set_stopped(std::move(__self.get_receiver())); \
     return __coro_placeholder_t{};                              \
   }
 

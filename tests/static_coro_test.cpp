@@ -965,6 +965,63 @@ TEST(StaticCoro, NoexceptContextlessLambdaAllowsValueOnlyReceiver)
     EXPECT_EQ(value, 13);
 }
 
+struct seeded_receiver
+{
+    using receiver_concept = stdexec::receiver_tag;
+
+    int seed = 0;
+    int *out = nullptr;
+
+    void set_value(int v) noexcept
+    {
+        if (out)
+            *out = v;
+    }
+
+    auto get_env() const noexcept { return stdexec::env<>{}; }
+};
+
+struct receiver_init_work
+{
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx, (int, value, ctx.get_receiver().seed))
+        STATIC_CORO_RETURN_VALUE(ctx.value)
+        STATIC_CORO_END
+    }
+};
+
+TEST(StaticCoro, GetReceiverInLocalInitializer)
+{
+    int value = 0;
+    auto op = stdexec::connect(
+        static_coro::make_sender<receiver_init_work, int_signatures>(),
+        seeded_receiver{41, &value});
+    stdexec::start(op);
+    EXPECT_EQ(value, 41);
+}
+
+struct receiver_access_work
+{
+    static constexpr auto resume(auto &ctx) noexcept
+    {
+        STATIC_CORO_BEGIN(ctx)
+        auto &receiver = ctx.get_receiver();
+        STATIC_CORO_RETURN_VALUE(receiver.seed)
+        STATIC_CORO_END
+    }
+};
+
+TEST(StaticCoro, GetReceiver)
+{
+    int value = 0;
+    auto op = stdexec::connect(
+        static_coro::make_sender<receiver_access_work, int_signatures>(),
+        seeded_receiver{42, &value});
+    stdexec::start(op);
+    EXPECT_EQ(value, 42);
+}
+
 struct await_into_single_work
 {
     static constexpr auto resume(auto &ctx) noexcept
